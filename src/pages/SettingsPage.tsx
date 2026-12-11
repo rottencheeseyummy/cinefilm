@@ -172,6 +172,43 @@ export function SettingsPage() {
 
         <div className="space-y-4 rounded-xl border p-5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--line)' }}>
           <div>
+            <label className="mb-2 block text-xs font-medium" style={{ color: 'var(--fg-muted)' }}>
+              Mode Sumber Katalog
+            </label>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              {[
+                { id: 'auto' as const, label: 'Auto (LK21 + Failover)', sub: 'LK21.de utama, otomatis failover bila diblokir' },
+                { id: 'lk21' as const, label: 'LK21.de Langsung', sub: 'Hanya fetch langsung dari lk21.de' },
+                { id: 'global' as const, label: 'Global Cinema', sub: 'Cinemeta + 6 server (NontonGo Sub Indo, VidSrc)' },
+              ].map((opt) => {
+                const active = settings.sourceMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      updateSettings({ sourceMode: opt.id });
+                      showToast(`Mode sumber: ${opt.label}`);
+                    }}
+                    className="rounded-lg border p-3 text-left transition-colors"
+                    style={{
+                      backgroundColor: active ? 'var(--surface-hover)' : 'var(--surface)',
+                      borderColor: active ? 'var(--accent)' : 'var(--line)',
+                    }}
+                  >
+                    <div className="text-xs font-semibold" style={{ color: active ? 'var(--accent)' : 'var(--fg)' }}>
+                      {opt.label}
+                    </div>
+                    <div className="mt-0.5 text-[11px]" style={{ color: 'var(--fg-muted)' }}>
+                      {opt.sub}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div>
             <label className="mb-1.5 block text-xs font-medium" style={{ color: 'var(--fg-muted)' }}>
               Custom Mirror Film (opsional, contoh: https://tv13.lk21official.cc)
             </label>
@@ -276,7 +313,7 @@ export function SettingsPage() {
       </section>
 
       <footer className="border-t pt-6 text-xs" style={{ borderColor: 'var(--line)', color: 'var(--fg-subtle)' }}>
-        Cinefilm v1.0.0 · Cross-Platform Windows (.exe) &amp; Android (.apk) · github.com/rottencheeseyummy
+        Cinefilm v1.0.1 · Cross-Platform Windows (.exe) &amp; Android (.apk) · github.com/rottencheeseyummy
       </footer>
     </div>
   );

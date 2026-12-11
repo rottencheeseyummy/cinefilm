@@ -20,6 +20,12 @@ import {
   resolveAbs,
   stripTags,
 } from './lk21Parser';
+import {
+  fetchGlobalCatalog,
+  fetchGlobalDetail,
+  fetchGlobalHome,
+  searchGlobal,
+} from './globalCatalog';
 
 const DEFAULT_MOVIE_MIRRORS = [
   'https://lk21.de',
@@ -29,9 +35,9 @@ const DEFAULT_MOVIE_MIRRORS = [
 ];
 
 const DEFAULT_SERIES_MIRRORS = [
+  'https://dramamu.lk21.de',
   'https://tv1.nontondrama.vip',
   'https://tv.nontondrama.vip',
-  'https://tv9.nontondrama.my',
 ];
 
 const DEFAULT_SEARCH_API = 'https://gudangvape.com';
@@ -40,8 +46,9 @@ const UA =
   'Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
 
 let cachedElectronBridge = '';
-let cachedOrigins = { movieOrigin: '', seriesOrigin: '', resolvedAt: 0 };
-let activeSettings: Partial<AppSettings> = {};
+let nativeMovieProbe = { origin: '', ok: false, checkedAt: 0, html: '' };
+let nativeSeriesProbe = { origin: '', ok: false, checkedAt: 0 };
+let activeSettings: Partial<AppSettings> = { sourceMode: 'auto' };
 
 const cacheMap = new Map<string, { data: unknown; expiresAt: number }>();
 
@@ -61,7 +68,8 @@ function setCached(key: string, data: unknown, ttlMs: number) {
 
 export function clearApiCache() {
   cacheMap.clear();
-  cachedOrigins = { movieOrigin: '', seriesOrigin: '', resolvedAt: 0 };
+  nativeMovieProbe = { origin: '', ok: false, checkedAt: 0, html: '' };
+  nativeSeriesProbe = { origin: '', ok: false, checkedAt: 0 };
 }
 
 export async function getElectronBridgeUrl(): Promise<string> {
@@ -91,6 +99,7 @@ export async function syncEngineSettings(settings: Partial<AppSettings>) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          sourceMode: settings.sourceMode || 'auto',
           customMovieOrigin: settings.customMovieMirror?.trim() || '',
           customSeriesOrigin: settings.customSeriesMirror?.trim() || '',
           customBridgeUrl: settings.customBridgeUrl?.trim() || '',
@@ -102,7 +111,11 @@ export async function syncEngineSettings(settings: Partial<AppSettings>) {
 
 export function getProxiedImageUrl(rawUrl: string): string {
   if (!rawUrl) return '';
-  if (cachedElectronBridge && /^https?:\/\//i.test(rawUrl)) {
+  if (
+    cachedElectronBridge &&
+    /^https?:\/\//i.test(rawUrl) &&
+    !/images\.metahub\.space/i.test(rawUrl)
+  ) {
     return `${cachedElectronBridge}/api/image?url=${encodeURIComponent(rawUrl)}`;
   }
   return rawUrl;
@@ -132,7 +145,6 @@ export function getStreamUrlForPlayer(server: ServerOption): { mode: 'hls' | 'if
   return { mode: 'iframe', url: server.resolvedUrl || server.url };
 }
 
-// Low-level cross-platform HTTP GET/POST for Android CapacitorHttp & Web
 async function nativeRequest(
   url: string,
   opts: { method?: 'GET' | 'POST'; headers?: Record<string, string>; body?: string; timeoutMs?: number } = {}
@@ -150,8 +162,8 @@ async function nativeRequest(
       method: opts.method || 'GET',
       headers,
       data: opts.body,
-      connectTimeout: opts.timeoutMs || 12000,
-      readTimeout: opts.timeoutMs || 12000,
+      connectTimeout: opts.timeoutMs || 10000,
+      readTimeout: opts.timeoutMs || 10000,
       responseType: 'text',
     });
     const text = typeof res.data === 'string' ? res.data : JSON.stringify(res.data ?? '');
@@ -163,50 +175,67 @@ async function nativeRequest(
     headers,
     body: opts.body,
     redirect: 'follow',
-    signal: AbortSignal.timeout(opts.timeoutMs || 12000),
+    signal: AbortSignal.timeout(opts.timeoutMs || 10000),
   });
   return { status: res.status, url: res.url || url, text: await res.text() };
 }
 
-async function resolveNativeOrigins(): Promise<{ movieOrigin: string; seriesOrigin: string }> {
-  if (cachedOrigins.movieOrigin && Date.now() - cachedOrigins.resolvedAt < 10 * 60 * 1000) {
-    return cachedOrigins;
+async function fetchJsonNative(url: string): Promise<unknown> {
+  const r = await nativeRequest(url, {
+    headers: { Accept: 'application/json' },
+    timeoutMs: 10000,
+  });
+  if (r.status < 200 || r.status >= 300) throw new Error(`HTTP ${r.status}`);
+  return JSON.parse(r.text);
+}
+
+async function raceNativeMirror(candidates: string[]): Promise<{ origin: string; html: string } | null> {
+  const attempts = candidates.map(async (c) => {
+    const origin = new URL(c).origin;
+    const r = await nativeRequest(origin, { timeoutMs: 3800 });
+    if (isBlockedHtml(r.status, r.url, r.text)) throw new Error(`Blocked ${r.status}`);
+    return { origin: new URL(r.url || origin).origin, html: r.text };
+  });
+  try {
+    return await Promise.any(attempts);
+  } catch {
+    return null;
   }
-  const movieCandidates = [
+}
+
+async function resolveNativeMovieOrigin() {
+  if (nativeMovieProbe.checkedAt && Date.now() - nativeMovieProbe.checkedAt < 5 * 60 * 1000) {
+    return nativeMovieProbe;
+  }
+  const candidates = [
     ...(activeSettings.customMovieMirror?.trim() ? [activeSettings.customMovieMirror.trim()] : []),
     ...DEFAULT_MOVIE_MIRRORS,
   ];
-  const seriesCandidates = [
+  const hit = await raceNativeMirror(candidates);
+  nativeMovieProbe = {
+    origin: hit ? hit.origin : '',
+    ok: Boolean(hit),
+    checkedAt: Date.now(),
+    html: hit ? hit.html : '',
+  };
+  return nativeMovieProbe;
+}
+
+async function resolveNativeSeriesOrigin() {
+  if (nativeSeriesProbe.checkedAt && Date.now() - nativeSeriesProbe.checkedAt < 5 * 60 * 1000) {
+    return nativeSeriesProbe;
+  }
+  const candidates = [
     ...(activeSettings.customSeriesMirror?.trim() ? [activeSettings.customSeriesMirror.trim()] : []),
     ...DEFAULT_SERIES_MIRRORS,
   ];
-
-  let movieOrigin = movieCandidates[0];
-  for (const c of movieCandidates) {
-    try {
-      const origin = new URL(c).origin;
-      const r = await nativeRequest(origin, { timeoutMs: 7000 });
-      if (!isBlockedHtml(r.status, r.url, r.text)) {
-        movieOrigin = new URL(r.url || origin).origin;
-        break;
-      }
-    } catch {}
-  }
-
-  let seriesOrigin = seriesCandidates[0];
-  for (const c of seriesCandidates) {
-    try {
-      const origin = new URL(c).origin;
-      const r = await nativeRequest(origin, { timeoutMs: 7000 });
-      if (!isBlockedHtml(r.status, r.url, r.text)) {
-        seriesOrigin = new URL(r.url || origin).origin;
-        break;
-      }
-    } catch {}
-  }
-
-  cachedOrigins = { movieOrigin, seriesOrigin, resolvedAt: Date.now() };
-  return cachedOrigins;
+  const hit = await raceNativeMirror(candidates);
+  nativeSeriesProbe = {
+    origin: hit ? hit.origin : '',
+    ok: Boolean(hit),
+    checkedAt: Date.now(),
+  };
+  return nativeSeriesProbe;
 }
 
 async function unwrapVideonodeNative(embedUrl: string): Promise<string> {
@@ -225,7 +254,7 @@ async function unwrapVideonodeNative(embedUrl: string): Promise<string> {
         Accept: 'application/json,text/plain,*/*',
       },
       body: `host=${encodeURIComponent(parts[idx + 1])}&id=${encodeURIComponent(parts[idx + 2])}`,
-      timeoutMs: 6000,
+      timeoutMs: 5500,
     });
     if (res.status >= 200 && res.status < 300) {
       const json = JSON.parse(res.text);
@@ -246,7 +275,7 @@ async function validateServerNative(srv: { label: string; url: string }): Promis
       if (slug) {
         const vr = await nativeRequest(`${parsed.origin}/verify/${encodeURIComponent(slug)}`, {
           headers: { Referer: unwrappedUrl, Accept: 'application/json' },
-          timeoutMs: 6000,
+          timeoutMs: 5000,
         });
         if (vr.status >= 200 && vr.status < 300) {
           const vj = JSON.parse(vr.text);
@@ -285,7 +314,7 @@ async function fetchBridgeOrRemote<T>(endpoint: string): Promise<T | null> {
   if (custom) {
     const res = await nativeRequest(`${custom}${endpoint}`, {
       headers: { Accept: 'application/json' },
-      timeoutMs: 14000,
+      timeoutMs: 18000,
     });
     if (res.status >= 200 && res.status < 300) {
       return JSON.parse(res.text) as T;
@@ -296,7 +325,7 @@ async function fetchBridgeOrRemote<T>(endpoint: string): Promise<T | null> {
   const electronBridge = await getElectronBridgeUrl();
   if (electronBridge) {
     const res = await fetch(`${electronBridge}${endpoint}`, {
-      signal: AbortSignal.timeout(16000),
+      signal: AbortSignal.timeout(25000),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data?.error || `Bridge HTTP ${res.status}`);
@@ -306,31 +335,46 @@ async function fetchBridgeOrRemote<T>(endpoint: string): Promise<T | null> {
 }
 
 export async function fetchHome(): Promise<HomePayload> {
-  const cached = getCached<HomePayload>('home');
+  const mode = activeSettings.sourceMode || 'auto';
+  const cacheKey = `home:${mode}`;
+  const cached = getCached<HomePayload>(cacheKey);
   if (cached) return cached;
 
   const viaBridge = await fetchBridgeOrRemote<HomePayload>('/api/home');
   if (viaBridge) {
-    setCached('home', viaBridge, 8 * 60 * 1000);
+    setCached(cacheKey, viaBridge, 8 * 60 * 1000);
     return viaBridge;
   }
 
-  const { movieOrigin } = await resolveNativeOrigins();
-  const res = await nativeRequest(movieOrigin, {
-    headers: { Referer: `${movieOrigin}/` },
-    timeoutMs: 14000,
-  });
-  if (isBlockedHtml(res.status, res.url, res.text)) {
-    throw new Error(`LK21 tidak merespons (${res.status}) di ${res.url || movieOrigin}`);
+  if (mode === 'global') {
+    const payload = await fetchGlobalHome(fetchJsonNative);
+    setCached(cacheKey, payload, 8 * 60 * 1000);
+    return payload;
   }
-  const finalOrigin = new URL(res.url || movieOrigin).origin;
-  const payload = parseHomeHtml(res.text, finalOrigin);
-  setCached('home', payload, 8 * 60 * 1000);
+
+  const probe = await resolveNativeMovieOrigin();
+  if (!probe.ok) {
+    if (mode === 'auto') {
+      const payload = await fetchGlobalHome(fetchJsonNative);
+      setCached(cacheKey, payload, 8 * 60 * 1000);
+      return payload;
+    }
+    throw new Error('LK21.de tidak merespons di jaringan saat ini.');
+  }
+
+  const payload = parseHomeHtml(probe.html, probe.origin);
+  if (payload.categories.length === 0 && mode === 'auto') {
+    const fallback = await fetchGlobalHome(fetchJsonNative);
+    setCached(cacheKey, fallback, 8 * 60 * 1000);
+    return fallback;
+  }
+  setCached(cacheKey, payload, 8 * 60 * 1000);
   return payload;
 }
 
 export async function fetchCatalog(path: string, page = 1): Promise<CatalogPayload> {
-  const cacheKey = `catalog:${path}:${page}`;
+  const mode = activeSettings.sourceMode || 'auto';
+  const cacheKey = `catalog:${mode}:${path}:${page}`;
   const cached = getCached<CatalogPayload>(cacheKey);
   if (cached) return cached;
 
@@ -342,44 +386,67 @@ export async function fetchCatalog(path: string, page = 1): Promise<CatalogPaylo
     return viaBridge;
   }
 
-  const { movieOrigin, seriesOrigin } = await resolveNativeOrigins();
+  if (mode === 'global') {
+    const payload = await fetchGlobalCatalog(path, page, fetchJsonNative);
+    setCached(cacheKey, payload, 8 * 60 * 1000);
+    return payload;
+  }
+
   let cleanPath = path.startsWith('/') ? path : `/${path}`;
   if (/^\/(?:genre\/)?anime$/i.test(cleanPath)) cleanPath = '/genre/animation';
   if (/^\/country\/korea$/i.test(cleanPath)) cleanPath = '/country/south-korea';
 
   const isSeriesRoute = /^\/(nontondrama|series)/i.test(cleanPath);
-  const origin = isSeriesRoute ? seriesOrigin : movieOrigin;
+  const probe = isSeriesRoute ? await resolveNativeSeriesOrigin() : await resolveNativeMovieOrigin();
+  if (!probe.ok) {
+    if (mode === 'auto') {
+      const payload = await fetchGlobalCatalog(path, page, fetchJsonNative);
+      setCached(cacheKey, payload, 8 * 60 * 1000);
+      return payload;
+    }
+    throw new Error('Katalog LK21 tidak tersedia di jaringan ini.');
+  }
+
+  const origin = probe.origin;
   const effectivePath = isSeriesRoute ? '/latest' : cleanPath;
   const pagedPath = page > 1 ? `${effectivePath.replace(/\/+$/, '')}/page/${page}` : effectivePath;
   const targetUrl = `${origin}${pagedPath}`;
 
-  const res = await nativeRequest(targetUrl, {
-    headers: { Referer: `${origin}/` },
-    timeoutMs: 13000,
-  });
-  if (isBlockedHtml(res.status, res.url, res.text)) {
-    throw new Error(`Katalog tidak tersedia (${res.status})`);
+  try {
+    const res = await nativeRequest(targetUrl, {
+      headers: { Referer: `${origin}/` },
+      timeoutMs: 10000,
+    });
+    if (isBlockedHtml(res.status, res.url, res.text)) throw new Error(`HTTP ${res.status}`);
+
+    const defaultGenre = isSeriesRoute
+      ? 'Series'
+      : cleanPath.replace(/^\/+|\/+$/g, '').split('/').pop() || 'Film';
+    const items = extractArticles(res.text, res.url || targetUrl, defaultGenre);
+    const pagBlock = res.text.match(/<ul\b[^>]*class=["'][^"']*pagination[^"']*["'][^>]*>[\s\S]*?<\/ul>/i)?.[0] || '';
+    const hasNextPage =
+      /rel=["']next["']/i.test(res.text) ||
+      new RegExp(`>(?:\\s*(?:Next|»|${page + 1})\\s*)<`, 'i').test(pagBlock);
+
+    const payload: CatalogPayload = { path: cleanPath, page, hasNextPage, items };
+    setCached(cacheKey, payload, 8 * 60 * 1000);
+    return payload;
+  } catch (err) {
+    if (mode === 'auto') {
+      const payload = await fetchGlobalCatalog(path, page, fetchJsonNative);
+      setCached(cacheKey, payload, 8 * 60 * 1000);
+      return payload;
+    }
+    throw err;
   }
-
-  const defaultGenre = isSeriesRoute
-    ? 'Series'
-    : cleanPath.replace(/^\/+|\/+$/g, '').split('/').pop() || 'Film';
-  const items = extractArticles(res.text, res.url || targetUrl, defaultGenre);
-  const pagBlock = res.text.match(/<ul\b[^>]*class=["'][^"']*pagination[^"']*["'][^>]*>[\s\S]*?<\/ul>/i)?.[0] || '';
-  const hasNextPage =
-    /rel=["']next["']/i.test(res.text) ||
-    new RegExp(`>(?:\\s*(?:Next|»|${page + 1})\\s*)<`, 'i').test(pagBlock);
-
-  const payload: CatalogPayload = { path: cleanPath, page, hasNextPage, items };
-  setCached(cacheKey, payload, 8 * 60 * 1000);
-  return payload;
 }
 
 export async function searchMovies(query: string, page = 1): Promise<SearchPayload> {
   const q = query.trim();
   if (!q) return { query: '', page: 1, totalPages: 1, hasNextPage: false, results: [] };
 
-  const cacheKey = `search:${q.toLowerCase()}:${page}`;
+  const mode = activeSettings.sourceMode || 'auto';
+  const cacheKey = `search:${mode}:${q.toLowerCase()}:${page}`;
   const cached = getCached<SearchPayload>(cacheKey);
   if (cached) return cached;
 
@@ -391,12 +458,30 @@ export async function searchMovies(query: string, page = 1): Promise<SearchPaylo
     return viaBridge;
   }
 
-  const { movieOrigin, seriesOrigin } = await resolveNativeOrigins();
+  if (mode === 'global') {
+    const payload = await searchGlobal(q, fetchJsonNative);
+    setCached(cacheKey, payload, 5 * 60 * 1000);
+    return payload;
+  }
+
+  const movieProbe = await resolveNativeMovieOrigin();
+  if (!movieProbe.ok) {
+    if (mode === 'auto') {
+      const payload = await searchGlobal(q, fetchJsonNative);
+      setCached(cacheKey, payload, 5 * 60 * 1000);
+      return payload;
+    }
+    throw new Error('Pencarian LK21 tidak tersedia di jaringan ini.');
+  }
+
+  const seriesProbe = await resolveNativeSeriesOrigin();
+  const movieOrigin = movieProbe.origin;
+  const seriesOrigin = seriesProbe.origin || 'https://tv1.nontondrama.vip';
   let searchApiUrl = DEFAULT_SEARCH_API;
   let thumbBase = DEFAULT_THUMB_BASE;
 
   try {
-    const sPage = await nativeRequest(`${movieOrigin}/search`, { timeoutMs: 6000 });
+    const sPage = await nativeRequest(`${movieOrigin}/search`, { timeoutMs: 5000 });
     const bodyTag = sPage.text.match(/<body\b[^>]*>/i)?.[0] || '';
     searchApiUrl = getAttr(bodyTag, 'data-search_url') || searchApiUrl;
     thumbBase = getAttr(bodyTag, 'data-thumbnail_url') || thumbBase;
@@ -409,7 +494,7 @@ export async function searchMovies(query: string, page = 1): Promise<SearchPaylo
     const apiUrl = `${searchApiUrl.replace(/\/+$/, '')}/search.php?s=${encodeURIComponent(q)}&page=${page}`;
     const res = await nativeRequest(apiUrl, {
       headers: { Referer: `${movieOrigin}/`, Origin: movieOrigin, Accept: 'application/json' },
-      timeoutMs: 9000,
+      timeoutMs: 7000,
     });
     if (res.status >= 200 && res.status < 300) {
       const json = JSON.parse(res.text);
@@ -443,11 +528,17 @@ export async function searchMovies(query: string, page = 1): Promise<SearchPaylo
   if (results.length === 0) {
     const fallbackRes = await nativeRequest(`${movieOrigin}/search/?s=${encodeURIComponent(q)}`, {
       headers: { Referer: `${movieOrigin}/` },
-      timeoutMs: 9000,
+      timeoutMs: 7000,
     }).catch(() => null);
     if (fallbackRes && !isBlockedHtml(fallbackRes.status, fallbackRes.url, fallbackRes.text)) {
       results.push(...extractArticles(fallbackRes.text, movieOrigin, 'Film'));
     }
+  }
+
+  if (results.length === 0 && mode === 'auto') {
+    const payload = await searchGlobal(q, fetchJsonNative);
+    setCached(cacheKey, payload, 5 * 60 * 1000);
+    return payload;
   }
 
   const payload: SearchPayload = {
@@ -472,6 +563,12 @@ export async function fetchMovieDetail(targetUrl: string): Promise<MovieDetail> 
     return viaBridge;
   }
 
+  if (targetUrl.startsWith('cinefilm://global/')) {
+    const payload = await fetchGlobalDetail(targetUrl, fetchJsonNative);
+    setCached(cacheKey, payload, 8 * 60 * 1000);
+    return payload;
+  }
+
   let currentUrl = targetUrl;
   let html = '';
   let finalUrl = targetUrl;
@@ -482,7 +579,7 @@ export async function fetchMovieDetail(targetUrl: string): Promise<MovieDetail> 
     visited.add(currentUrl);
     const res = await nativeRequest(currentUrl, {
       headers: { Referer: `${new URL(currentUrl).origin}/` },
-      timeoutMs: 13000,
+      timeoutMs: 11000,
     });
     if (isBlockedHtml(res.status, res.url, res.text)) {
       throw new Error(`Detail tidak dapat dimuat (${res.status})`);
@@ -525,7 +622,7 @@ export async function fetchMovieDetail(targetUrl: string): Promise<MovieDetail> 
     try {
       const epRes = await nativeRequest(episodes[0].url, {
         headers: { Referer: `${new URL(finalUrl).origin}/` },
-        timeoutMs: 12000,
+        timeoutMs: 10000,
       });
       serverSourceUrl = epRes.url || episodes[0].url;
       const epData = extractServersAndIframe(epRes.text, serverSourceUrl);
@@ -571,6 +668,7 @@ export async function probeAllMirrors(): Promise<MirrorStatus[]> {
       ...(activeSettings.customMovieMirror?.trim() ? [activeSettings.customMovieMirror.trim()] : []),
       ...DEFAULT_MOVIE_MIRRORS,
       ...DEFAULT_SERIES_MIRRORS,
+      'https://cinemeta-catalogs.strem.io/top/catalog/movie/top.json',
     ])
   );
 
@@ -578,7 +676,7 @@ export async function probeAllMirrors(): Promise<MirrorStatus[]> {
     candidates.map(async (url) => {
       const start = Date.now();
       try {
-        const res = await nativeRequest(url, { timeoutMs: 6000 });
+        const res = await nativeRequest(url, { timeoutMs: 4500 });
         const blocked = isBlockedHtml(res.status, res.url, res.text);
         return {
           url,

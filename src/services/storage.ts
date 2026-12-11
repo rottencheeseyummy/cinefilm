@@ -13,6 +13,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   filmGrain: true,
   reducedMotion: false,
   autoPlayNext: true,
+  sourceMode: 'auto',
   customMovieMirror: '',
   customSeriesMirror: '',
   customBridgeUrl: '',

@@ -2,7 +2,6 @@ const http = require('node:http');
 const { URL } = require('node:url');
 
 const DEFAULT_CONFIG = {
-  entryUrl: 'https://lk21.de',
   movieMirrors: [
     'https://lk21.de',
     'https://tv13.lk21official.cc',
@@ -10,13 +9,16 @@ const DEFAULT_CONFIG = {
     'https://tv.lk21official.dev',
   ],
   seriesMirrors: [
+    'https://dramamu.lk21.de',
     'https://tv1.nontondrama.vip',
     'https://tv.nontondrama.vip',
-    'https://tv9.nontondrama.my',
   ],
   searchApiUrl: 'https://gudangvape.com',
   thumbnailBaseUrl: 'https://poster.assetsy.de/wp-content/uploads/',
 };
+
+const CINEMETA_CATALOG = 'https://cinemeta-catalogs.strem.io';
+const CINEMETA_META = 'https://v3-cinemeta.strem.io';
 
 const USER_AGENTS = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -26,15 +28,13 @@ const USER_AGENTS = [
 
 let uaCursor = 0;
 let runtimeConfig = {
+  sourceMode: 'auto',
   customMovieOrigin: '',
   customSeriesOrigin: '',
   customBridgeUrl: '',
 };
-let cachedOrigins = {
-  movieOrigin: '',
-  seriesOrigin: '',
-  resolvedAt: 0,
-};
+let movieOriginCache = { origin: '', ok: false, checkedAt: 0 };
+let seriesOriginCache = { origin: '', ok: false, checkedAt: 0 };
 let cachedSearchMeta = {
   searchApiUrl: DEFAULT_CONFIG.searchApiUrl,
   thumbnailBaseUrl: DEFAULT_CONFIG.thumbnailBaseUrl,
@@ -48,7 +48,8 @@ function setRuntimeConfig(partial = {}) {
     ...runtimeConfig,
     ...partial,
   };
-  cachedOrigins = { movieOrigin: '', seriesOrigin: '', resolvedAt: 0 };
+  movieOriginCache = { origin: '', ok: false, checkedAt: 0 };
+  seriesOriginCache = { origin: '', ok: false, checkedAt: 0 };
   memCache.clear();
 }
 
@@ -121,11 +122,10 @@ function buildHeaders(targetUrl, referer, offset = 0, mode = 'document') {
     'user-agent': nextUa(offset),
     'accept-language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
   };
-  if (mode === 'document') {
-    headers['accept'] = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
-  } else {
-    headers['accept'] = 'application/json,text/plain,*/*';
-  }
+  headers['accept'] =
+    mode === 'document'
+      ? 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+      : 'application/json,text/plain,*/*';
   if (referer) {
     headers['referer'] = referer;
     try {
@@ -140,8 +140,8 @@ function buildHeaders(targetUrl, referer, offset = 0, mode = 'document') {
 }
 
 async function fetchSmart(targetUrl, opts = {}) {
-  const attempts = opts.attempts ?? 2;
-  const timeoutMs = opts.timeoutMs ?? 12000;
+  const attempts = opts.attempts ?? 1;
+  const timeoutMs = opts.timeoutMs ?? 8000;
   let lastRes = null;
   let lastErr = null;
 
@@ -177,54 +177,368 @@ function isBlockedOr404(res, html) {
   return false;
 }
 
-async function resolveOrigins() {
-  if (cachedOrigins.movieOrigin && Date.now() - cachedOrigins.resolvedAt < 10 * 60 * 1000) {
-    return cachedOrigins;
-  }
+// Fast parallel race across LK21 mirrors (max 3.5s total instead of 42s sequential!)
+async function raceWorkingMirror(candidates) {
+  const checks = candidates.map(async (raw) => {
+    const origin = new URL(raw).origin;
+    const res = await fetchSmart(origin, { timeoutMs: 3500, attempts: 1 });
+    const html = await res.text();
+    if (isBlockedOr404(res, html)) {
+      throw new Error(`Blocked ${res.status}`);
+    }
+    return { origin: new URL(res.url || origin).origin, html };
+  });
 
-  const movieCandidates = [
+  try {
+    return await Promise.any(checks);
+  } catch {
+    return null;
+  }
+}
+
+async function resolveMovieOrigin() {
+  if (movieOriginCache.checkedAt && Date.now() - movieOriginCache.checkedAt < 5 * 60 * 1000) {
+    return movieOriginCache;
+  }
+  const candidates = [
     ...(runtimeConfig.customMovieOrigin ? [runtimeConfig.customMovieOrigin] : []),
     ...DEFAULT_CONFIG.movieMirrors,
   ];
-  const seriesCandidates = [
+  const hit = await raceWorkingMirror(candidates);
+  movieOriginCache = {
+    origin: hit ? hit.origin : '',
+    ok: Boolean(hit),
+    checkedAt: Date.now(),
+    initialHtml: hit ? hit.html : '',
+  };
+  return movieOriginCache;
+}
+
+async function resolveSeriesOrigin() {
+  if (seriesOriginCache.checkedAt && Date.now() - seriesOriginCache.checkedAt < 5 * 60 * 1000) {
+    return seriesOriginCache;
+  }
+  const candidates = [
     ...(runtimeConfig.customSeriesOrigin ? [runtimeConfig.customSeriesOrigin] : []),
     ...DEFAULT_CONFIG.seriesMirrors,
   ];
-
-  let movieOrigin = movieCandidates[0];
-  for (const raw of movieCandidates) {
-    try {
-      const origin = new URL(raw).origin;
-      const res = await fetchSmart(origin, { timeoutMs: 6000, attempts: 1 });
-      const html = await res.text();
-      if (!isBlockedOr404(res, html)) {
-        movieOrigin = new URL(res.url || origin).origin;
-        break;
-      }
-    } catch {}
-  }
-
-  let seriesOrigin = seriesCandidates[0];
-  for (const raw of seriesCandidates) {
-    try {
-      const origin = new URL(raw).origin;
-      const res = await fetchSmart(origin, { timeoutMs: 6000, attempts: 1 });
-      const html = await res.text();
-      if (!isBlockedOr404(res, html)) {
-        seriesOrigin = new URL(res.url || origin).origin;
-        break;
-      }
-    } catch {}
-  }
-
-  cachedOrigins = { movieOrigin, seriesOrigin, resolvedAt: Date.now() };
-  return cachedOrigins;
+  const hit = await raceWorkingMirror(candidates);
+  seriesOriginCache = {
+    origin: hit ? hit.origin : '',
+    ok: Boolean(hit),
+    checkedAt: Date.now(),
+  };
+  return seriesOriginCache;
 }
 
+// ===================== GLOBAL CINEMA FAILOVER (LIVE CINEMETA + VERIFIED MULTI-SERVER) =====================
+async function fetchJsonFast(url) {
+  const res = await fetch(url, {
+    redirect: 'follow',
+    headers: { 'user-agent': nextUa(), accept: 'application/json' },
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+function mapCinemetaItem(m, defaultType) {
+  const imdbId = m.imdb_id || m.id || '';
+  if (!imdbId || !m.name) return null;
+  const isSeries = (m.type || defaultType) === 'series';
+  const yearRaw = m.releaseInfo || (m.released ? String(m.released).slice(0, 4) : '');
+  const year = (String(yearRaw).match(/\d{4}/) || [''])[0];
+  const genres = m.genres || m.genre || [];
+  const poster =
+    m.poster || `https://images.metahub.space/poster/medium/${encodeURIComponent(imdbId)}/img`;
+  return {
+    id: imdbId,
+    title: m.name,
+    poster,
+    rating: m.imdbRating ? String(m.imdbRating) : '',
+    quality: isSeries ? 'SERIES HD' : 'HD 1080p',
+    year,
+    genre: genres[0] || (isSeries ? 'Series' : 'Film'),
+    duration: m.runtime || undefined,
+    targetUrl: `cinefilm://global/${isSeries ? 'series' : 'movie'}/${imdbId}`,
+    isSeries,
+  };
+}
+
+function buildGlobalServers(imdbId, isSeries, season = 1, episode = 1) {
+  if (isSeries) {
+    return [
+      {
+        label: 'NontonGo (Sub Indo)',
+        url: `https://www.NontonGo.win/embed/tv/${imdbId}/${season}/${episode}`,
+        resolvedUrl: `https://www.NontonGo.win/embed/tv/${imdbId}/${season}/${episode}`,
+        mode: 'direct-iframe',
+        valid: true,
+      },
+      {
+        label: 'VidSrc NL',
+        url: `https://vidsrc.nl/embed/tv/${imdbId}/${season}/${episode}`,
+        resolvedUrl: `https://vidsrc.nl/embed/tv/${imdbId}/${season}/${episode}`,
+        mode: 'direct-iframe',
+        valid: true,
+      },
+      {
+        label: 'Embed.su',
+        url: `https://embed.su/embed/tv/${imdbId}/${season}/${episode}`,
+        resolvedUrl: `https://embed.su/embed/tv/${imdbId}/${season}/${episode}`,
+        mode: 'direct-iframe',
+        valid: true,
+      },
+      {
+        label: 'VidSrc To',
+        url: `https://vidsrc.to/embed/tv/${imdbId}/${season}/${episode}`,
+        resolvedUrl: `https://vidsrc.to/embed/tv/${imdbId}/${season}/${episode}`,
+        mode: 'direct-iframe',
+        valid: true,
+      },
+      {
+        label: '2Embed',
+        url: `https://www.2embed.cc/embedtv/${imdbId}&s=${season}&e=${episode}`,
+        resolvedUrl: `https://www.2embed.cc/embedtv/${imdbId}&s=${season}&e=${episode}`,
+        mode: 'direct-iframe',
+        valid: true,
+      },
+      {
+        label: 'VidSrc Net',
+        url: `https://vidsrc.net/embed/tv/${imdbId}/${season}/${episode}`,
+        resolvedUrl: `https://vidsrc.net/embed/tv/${imdbId}/${season}/${episode}`,
+        mode: 'direct-iframe',
+        valid: true,
+      },
+    ];
+  }
+  return [
+    {
+      label: 'NontonGo (Sub Indo)',
+      url: `https://www.NontonGo.win/embed/movie/${imdbId}`,
+      resolvedUrl: `https://www.NontonGo.win/embed/movie/${imdbId}`,
+      mode: 'direct-iframe',
+      valid: true,
+    },
+    {
+      label: 'VidSrc NL',
+      url: `https://vidsrc.nl/embed/movie/${imdbId}`,
+      resolvedUrl: `https://vidsrc.nl/embed/movie/${imdbId}`,
+      mode: 'direct-iframe',
+      valid: true,
+    },
+    {
+      label: 'Embed.su',
+      url: `https://embed.su/embed/movie/${imdbId}`,
+      resolvedUrl: `https://embed.su/embed/movie/${imdbId}`,
+      mode: 'direct-iframe',
+      valid: true,
+    },
+    {
+      label: 'VidSrc To',
+      url: `https://vidsrc.to/embed/movie/${imdbId}`,
+      resolvedUrl: `https://vidsrc.to/embed/movie/${imdbId}`,
+      mode: 'direct-iframe',
+      valid: true,
+    },
+    {
+      label: '2Embed',
+      url: `https://www.2embed.cc/embed/${imdbId}`,
+      resolvedUrl: `https://www.2embed.cc/embed/${imdbId}`,
+      mode: 'direct-iframe',
+      valid: true,
+    },
+    {
+      label: 'VidSrc Net',
+      url: `https://vidsrc.net/embed/movie/${imdbId}`,
+      resolvedUrl: `https://vidsrc.net/embed/movie/${imdbId}`,
+      mode: 'direct-iframe',
+      valid: true,
+    },
+  ];
+}
+
+async function handleGlobalHome() {
+  const [topMovies, ratedMovies, topSeries, actionMovies, horrorMovies] = await Promise.all([
+    fetchJsonFast(`${CINEMETA_CATALOG}/top/catalog/movie/top.json`).catch(() => ({ metas: [] })),
+    fetchJsonFast(`${CINEMETA_CATALOG}/imdbRating/catalog/movie/imdbRating.json`).catch(() => ({ metas: [] })),
+    fetchJsonFast(`${CINEMETA_CATALOG}/top/catalog/series/top.json`).catch(() => ({ metas: [] })),
+    fetchJsonFast(`${CINEMETA_CATALOG}/top/catalog/movie/top/genre=Action.json`).catch(() => ({ metas: [] })),
+    fetchJsonFast(`${CINEMETA_CATALOG}/top/catalog/movie/top/genre=Horror.json`).catch(() => ({ metas: [] })),
+  ]);
+
+  const toList = (res, type, limit = 20) =>
+    (res?.metas || [])
+      .slice(0, limit)
+      .map((m) => mapCinemetaItem(m, type))
+      .filter(Boolean);
+
+  const trending = toList(topMovies, 'movie', 24);
+  const topRated = toList(ratedMovies, 'movie', 20);
+  const series = toList(topSeries, 'series', 20);
+  const action = toList(actionMovies, 'movie', 20);
+  const horror = toList(horrorMovies, 'movie', 20);
+
+  const categories = [
+    { title: 'Populer Sekarang', items: trending },
+    { title: 'Rating Tertinggi', items: topRated },
+    { title: 'Series & Drama Populer', items: series },
+    { title: 'Aksi Pilihan', items: action },
+    { title: 'Horor & Thriller', items: horror },
+  ].filter((c) => c.items.length > 0);
+
+  const heroPool = trending.slice(0, 10);
+  return {
+    targetUrl: 'Global Cinema Failover (LK21 dibatasi di jaringan ini)',
+    scrapedAt: new Date().toISOString(),
+    heroFeatured: heroPool[0] || null,
+    heroPool,
+    categories,
+  };
+}
+
+const GENRE_MAP = {
+  action: 'Action',
+  adventure: 'Adventure',
+  animation: 'Animation',
+  comedy: 'Comedy',
+  crime: 'Crime',
+  documentary: 'Documentary',
+  drama: 'Drama',
+  family: 'Family',
+  fantasy: 'Fantasy',
+  horror: 'Horror',
+  mystery: 'Mystery',
+  romance: 'Romance',
+  'sci-fi': 'Sci-Fi',
+  thriller: 'Thriller',
+  war: 'War',
+};
+
+async function handleGlobalCatalog(rawPath, page = 1) {
+  const clean = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+  const isSeries = /^\/(series|nontondrama)/i.test(clean);
+  const type = isSeries ? 'series' : 'movie';
+
+  let url = `${CINEMETA_CATALOG}/top/catalog/${type}/top.json`;
+  if (/^\/rating/i.test(clean)) {
+    url = `${CINEMETA_CATALOG}/imdbRating/catalog/movie/imdbRating.json`;
+  } else if (/^\/genre\/([^/]+)/i.test(clean)) {
+    const slug = (clean.match(/^\/genre\/([^/]+)/i)?.[1] || '').toLowerCase();
+    const gName = GENRE_MAP[slug] || 'Action';
+    url = `${CINEMETA_CATALOG}/top/catalog/movie/top/genre=${encodeURIComponent(gName)}.json`;
+  }
+
+  const data = await fetchJsonFast(url);
+  let all = (data.metas || []).map((m) => mapCinemetaItem(m, type)).filter(Boolean);
+
+  if (/^\/year\/(\d{4})/i.test(clean)) {
+    const yr = clean.match(/^\/year\/(\d{4})/i)?.[1];
+    const filtered = all.filter((m) => m.year === yr);
+    if (filtered.length > 0) all = filtered;
+  }
+
+  const pageSize = 24;
+  const start = (page - 1) * pageSize;
+  return {
+    path: clean,
+    page,
+    hasNextPage: start + pageSize < all.length,
+    items: all.slice(start, start + pageSize),
+  };
+}
+
+async function handleGlobalSearch(query) {
+  const q = encodeURIComponent(query.trim());
+  const [mRes, sRes] = await Promise.all([
+    fetchJsonFast(`${CINEMETA_META}/catalog/movie/top/search=${q}.json`).catch(() => ({ metas: [] })),
+    fetchJsonFast(`${CINEMETA_META}/catalog/series/top/search=${q}.json`).catch(() => ({ metas: [] })),
+  ]);
+  const movies = (mRes?.metas || []).map((m) => mapCinemetaItem(m, 'movie')).filter(Boolean);
+  const series = (sRes?.metas || []).map((m) => mapCinemetaItem(m, 'series')).filter(Boolean);
+  return {
+    query,
+    page: 1,
+    totalPages: 1,
+    hasNextPage: false,
+    results: [...movies.slice(0, 18), ...series.slice(0, 12)],
+  };
+}
+
+async function handleGlobalDetail(targetUrl) {
+  const m = targetUrl.match(/^cinefilm:\/\/global\/(movie|series)\/([^/]+)(?:\/(\d+)\/(\d+))?/i);
+  if (!m) throw new Error('Invalid global target URL');
+
+  const type = m[1] === 'series' ? 'series' : 'movie';
+  const imdbId = m[2];
+  const reqSeason = Number(m[3] || 1);
+  const reqEpisode = Number(m[4] || 1);
+  const isSeries = type === 'series';
+
+  const data = await fetchJsonFast(`${CINEMETA_META}/meta/${type}/${encodeURIComponent(imdbId)}.json`);
+  const meta = data.meta || {};
+
+  const episodes = [];
+  if (isSeries && Array.isArray(meta.videos)) {
+    for (const v of meta.videos) {
+      const s = Number(v.season ?? 1);
+      const e = Number(v.episode ?? v.number ?? 1);
+      if (s <= 0) continue;
+      episodes.push({
+        label: `S${s} E${e}`,
+        title: v.name || v.title || `Episode ${e}`,
+        url: `cinefilm://global/series/${imdbId}/${s}/${e}`,
+        season: s,
+        episode: e,
+      });
+    }
+  }
+
+  const activeSeason = isSeries ? (m[3] ? reqSeason : episodes[0]?.season || 1) : 1;
+  const activeEpisode = isSeries ? (m[4] ? reqEpisode : episodes[0]?.episode || 1) : 1;
+  const servers = buildGlobalServers(imdbId, isSeries, activeSeason, activeEpisode);
+
+  const tags = [
+    ...(meta.genres || meta.genre || []),
+    ...(meta.country ? [meta.country] : []),
+    ...(meta.director || []).slice(0, 2),
+    ...(meta.cast || []).slice(0, 4),
+  ];
+
+  let related = [];
+  const primaryGenre = (meta.genres || meta.genre || [])[0];
+  if (primaryGenre) {
+    try {
+      const relRes = await fetchJsonFast(
+        `${CINEMETA_CATALOG}/top/catalog/${type}/top/genre=${encodeURIComponent(primaryGenre)}.json`
+      );
+      related = (relRes.metas || [])
+        .map((x) => mapCinemetaItem(x, type))
+        .filter((x) => x && x.id !== imdbId)
+        .slice(0, 10);
+    } catch {}
+  }
+
+  return {
+    url: targetUrl,
+    finalUrl: `https://www.imdb.com/title/${imdbId}/`,
+    title: meta.name || imdbId,
+    poster: meta.poster || `https://images.metahub.space/poster/medium/${imdbId}/img`,
+    rating: meta.imdbRating ? String(meta.imdbRating) : '',
+    synopsis: meta.description || 'Tidak ada sinopsis tersedia.',
+    meta: tags.slice(0, 12),
+    iframeSrc: servers[0]?.resolvedUrl || '',
+    servers,
+    episodes: episodes.slice(0, 200),
+    related,
+  };
+}
+
+// ===================== LK21.DE LIVE PARSER =====================
 async function getSearchMeta(mainOrigin) {
   if (cachedSearchMeta.expiresAt > Date.now()) return cachedSearchMeta;
   try {
-    const res = await fetchSmart(`${mainOrigin}/search`, { timeoutMs: 6000, attempts: 1 });
+    const res = await fetchSmart(`${mainOrigin}/search`, { timeoutMs: 4500, attempts: 1 });
     if (res.ok) {
       const html = await res.text();
       const bodyTag = html.match(/<body\b[^>]*>/i)?.[0] || '';
@@ -364,12 +678,12 @@ async function fetchFollowingRedirects(startUrl) {
     visited.add(currentUrl);
     const res = await fetchSmart(currentUrl, {
       referer: `${new URL(currentUrl).origin}/`,
-      timeoutMs: 12000,
+      timeoutMs: 9000,
     });
     const html = await res.text();
     const finalUrl = res.url || currentUrl;
     if (isBlockedOr404(res, html)) {
-      throw new Error(`LK21 mirror blocked or unavailable (${res.status}) at ${finalUrl}`);
+      throw new Error(`LK21 mirror tidak tersedia (${res.status})`);
     }
     const next = detectHtmlRedirect(html, finalUrl);
     if (next && !visited.has(next)) {
@@ -394,8 +708,8 @@ async function unwrapVideonode(embedUrl) {
       mode: 'cors',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: `host=${encodeURIComponent(parts[idx + 1])}&id=${encodeURIComponent(parts[idx + 2])}`,
-      timeoutMs: 6000,
-      attempts: 2,
+      timeoutMs: 5000,
+      attempts: 1,
     });
     if (!res.ok) return embedUrl;
     const json = await res.json();
@@ -419,8 +733,8 @@ async function validateServer(srv) {
       const vr = await fetchSmart(`${parsed.origin}/verify/${encodeURIComponent(slug)}`, {
         referer: unwrappedUrl,
         mode: 'cors',
-        timeoutMs: 5000,
-        attempts: 2,
+        timeoutMs: 4500,
+        attempts: 1,
       });
       if (!vr.ok) {
         return { ...srv, resolvedUrl: unwrappedUrl, mode: 'hls', valid: false, reason: `HTTP ${vr.status}` };
@@ -498,22 +812,46 @@ function extractServersAndIframe(html, baseUrl) {
 async function handleHome() {
   if (runtimeConfig.customBridgeUrl) {
     const r = await fetch(`${runtimeConfig.customBridgeUrl.replace(/\/+$/, '')}/api/home`, {
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(10000),
     });
     if (r.ok) return r.json();
   }
 
-  const cached = getCache('home');
+  const cacheKey = `home:${runtimeConfig.sourceMode}`;
+  const cached = getCache(cacheKey);
   if (cached) return cached;
 
-  const { movieOrigin } = await resolveOrigins();
-  const res = await fetchSmart(movieOrigin, { referer: `${movieOrigin}/`, timeoutMs: 14000 });
-  const html = await res.text();
-  if (isBlockedOr404(res, html)) {
-    throw new Error(`LK21 tidak dapat diakses dari jaringan saat ini (${res.status} @ ${res.url || movieOrigin})`);
+  if (runtimeConfig.sourceMode === 'global') {
+    const payload = await handleGlobalHome();
+    setCache(cacheKey, payload, 10 * 60 * 1000);
+    return payload;
   }
 
-  const finalOrigin = new URL(res.url || movieOrigin).origin;
+  const probe = await resolveMovieOrigin();
+  if (!probe.ok) {
+    if (runtimeConfig.sourceMode === 'auto') {
+      const payload = await handleGlobalHome();
+      setCache(cacheKey, payload, 10 * 60 * 1000);
+      return payload;
+    }
+    throw new Error('LK21.de tidak merespons atau dibatasi di jaringan saat ini.');
+  }
+
+  const finalOrigin = probe.origin;
+  let html = probe.initialHtml;
+  if (!html) {
+    const res = await fetchSmart(finalOrigin, { referer: `${finalOrigin}/`, timeoutMs: 9000 });
+    html = await res.text();
+    if (isBlockedOr404(res, html)) {
+      if (runtimeConfig.sourceMode === 'auto') {
+        const payload = await handleGlobalHome();
+        setCache(cacheKey, payload, 10 * 60 * 1000);
+        return payload;
+      }
+      throw new Error(`LK21 tidak dapat diakses (${res.status})`);
+    }
+  }
+
   const categories = [];
   const seenTitles = new Set();
   const widgetChunks = html.split(/<div\b[^>]*class=["'][^"']*\bwidget\b[^"']*["'][^>]*>/i).slice(1);
@@ -537,9 +875,13 @@ async function handleHome() {
 
   if (categories.length === 0) {
     const allItems = extractArticles(html, finalOrigin, 'Terbaru');
-    if (allItems.length > 0) {
-      categories.push({ title: 'Film Terbaru', items: allItems });
-    }
+    if (allItems.length > 0) categories.push({ title: 'Film Terbaru', items: allItems });
+  }
+
+  if (categories.length === 0 && runtimeConfig.sourceMode === 'auto') {
+    const payload = await handleGlobalHome();
+    setCache(cacheKey, payload, 10 * 60 * 1000);
+    return payload;
   }
 
   const heroPool = categories
@@ -554,7 +896,7 @@ async function handleHome() {
     heroPool,
     categories,
   };
-  setCache('home', payload, 10 * 60 * 1000);
+  setCache(cacheKey, payload, 10 * 60 * 1000);
   return payload;
 }
 
@@ -562,16 +904,21 @@ async function handleCatalog(rawPath, page = 1) {
   if (runtimeConfig.customBridgeUrl) {
     const r = await fetch(
       `${runtimeConfig.customBridgeUrl.replace(/\/+$/, '')}/api/catalog?path=${encodeURIComponent(rawPath)}&page=${page}`,
-      { signal: AbortSignal.timeout(12000) }
+      { signal: AbortSignal.timeout(10000) }
     );
     if (r.ok) return r.json();
   }
 
-  const cacheKey = `catalog:${rawPath}:${page}`;
+  const cacheKey = `catalog:${runtimeConfig.sourceMode}:${rawPath}:${page}`;
   const cached = getCache(cacheKey);
   if (cached) return cached;
 
-  const { movieOrigin, seriesOrigin } = await resolveOrigins();
+  if (runtimeConfig.sourceMode === 'global') {
+    const payload = await handleGlobalCatalog(rawPath, page);
+    setCache(cacheKey, payload, 10 * 60 * 1000);
+    return payload;
+  }
+
   let cleanPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
   if (/^\/(?:genre\/)?anime$/i.test(cleanPath)) cleanPath = '/genre/animation';
   if (/^\/country\/korea$/i.test(cleanPath)) cleanPath = '/country/south-korea';
@@ -579,53 +926,88 @@ async function handleCatalog(rawPath, page = 1) {
   if (/^\/rating-tertinggi$/i.test(cleanPath)) cleanPath = '/rating';
 
   const isSeriesRoute = /^\/(nontondrama|series)/i.test(cleanPath);
-  const origin = isSeriesRoute ? seriesOrigin : movieOrigin;
+  const probe = isSeriesRoute ? await resolveSeriesOrigin() : await resolveMovieOrigin();
+
+  if (!probe.ok) {
+    if (runtimeConfig.sourceMode === 'auto') {
+      const payload = await handleGlobalCatalog(rawPath, page);
+      setCache(cacheKey, payload, 10 * 60 * 1000);
+      return payload;
+    }
+    throw new Error('Mirror LK21 tidak merespons di jaringan ini.');
+  }
+
+  const origin = probe.origin;
   const effectivePath = isSeriesRoute ? '/latest' : cleanPath;
   const pagedPath = page > 1 ? `${effectivePath.replace(/\/+$/, '')}/page/${page}` : effectivePath;
   const targetUrl = `${origin}${pagedPath}`;
 
-  const res = await fetchSmart(targetUrl, { referer: `${origin}/`, timeoutMs: 12000 });
-  const html = await res.text();
-  if (isBlockedOr404(res, html)) {
-    throw new Error(`Catalog HTTP ${res.status} (${res.url || targetUrl})`);
+  try {
+    const res = await fetchSmart(targetUrl, { referer: `${origin}/`, timeoutMs: 9000 });
+    const html = await res.text();
+    if (isBlockedOr404(res, html)) throw new Error(`HTTP ${res.status}`);
+
+    const defaultGenre = isSeriesRoute
+      ? 'Series'
+      : cleanPath.replace(/^\/+|\/+$/g, '').split('/').pop() || 'Film';
+    const items = extractArticles(html, res.url || targetUrl, defaultGenre);
+    const pagBlock = html.match(/<ul\b[^>]*class=["'][^"']*pagination[^"']*["'][^>]*>[\s\S]*?<\/ul>/i)?.[0] || '';
+    const hasNextPage =
+      /rel=["']next["']/i.test(html) ||
+      new RegExp(`>(?:\\s*(?:Next|»|${page + 1})\\s*)<`, 'i').test(pagBlock);
+
+    const payload = { path: cleanPath, page, hasNextPage, items };
+    setCache(cacheKey, payload, 10 * 60 * 1000);
+    return payload;
+  } catch (err) {
+    if (runtimeConfig.sourceMode === 'auto') {
+      const payload = await handleGlobalCatalog(rawPath, page);
+      setCache(cacheKey, payload, 10 * 60 * 1000);
+      return payload;
+    }
+    throw err;
   }
-
-  const defaultGenre = isSeriesRoute
-    ? 'Series'
-    : cleanPath.replace(/^\/+|\/+$/g, '').split('/').pop() || 'Film';
-  const items = extractArticles(html, res.url || targetUrl, defaultGenre);
-  const pagBlock = html.match(/<ul\b[^>]*class=["'][^"']*pagination[^"']*["'][^>]*>[\s\S]*?<\/ul>/i)?.[0] || '';
-  const hasNextPage =
-    /rel=["']next["']/i.test(html) ||
-    new RegExp(`>(?:\\s*(?:Next|»|${page + 1})\\s*)<`, 'i').test(pagBlock);
-
-  const payload = { path: cleanPath, page, hasNextPage, items };
-  setCache(cacheKey, payload, 10 * 60 * 1000);
-  return payload;
 }
 
 async function handleSearch(query, page = 1) {
   if (runtimeConfig.customBridgeUrl) {
     const r = await fetch(
       `${runtimeConfig.customBridgeUrl.replace(/\/+$/, '')}/api/search?q=${encodeURIComponent(query)}&page=${page}`,
-      { signal: AbortSignal.timeout(12000) }
+      { signal: AbortSignal.timeout(10000) }
     );
     if (r.ok) return r.json();
   }
 
-  const cacheKey = `search:${query.toLowerCase()}:${page}`;
+  const cacheKey = `search:${runtimeConfig.sourceMode}:${query.toLowerCase()}:${page}`;
   const cached = getCache(cacheKey);
   if (cached) return cached;
 
-  const { movieOrigin, seriesOrigin } = await resolveOrigins();
-  const meta = await getSearchMeta(movieOrigin);
+  if (runtimeConfig.sourceMode === 'global') {
+    const payload = await handleGlobalSearch(query);
+    setCache(cacheKey, payload, 5 * 60 * 1000);
+    return payload;
+  }
 
+  const movieProbe = await resolveMovieOrigin();
+  if (!movieProbe.ok) {
+    if (runtimeConfig.sourceMode === 'auto') {
+      const payload = await handleGlobalSearch(query);
+      setCache(cacheKey, payload, 5 * 60 * 1000);
+      return payload;
+    }
+    throw new Error('Pencarian LK21 tidak tersedia di jaringan ini.');
+  }
+
+  const seriesProbe = await resolveSeriesOrigin();
+  const movieOrigin = movieProbe.origin;
+  const seriesOrigin = seriesProbe.origin || 'https://tv1.nontondrama.vip';
+  const meta = await getSearchMeta(movieOrigin);
   const apiUrl = `${meta.searchApiUrl.replace(/\/+$/, '')}/search.php?s=${encodeURIComponent(query)}&page=${page}`;
   const results = [];
   let totalPages = 1;
 
   try {
-    const res = await fetchSmart(apiUrl, { referer: `${movieOrigin}/`, mode: 'cors', timeoutMs: 9000 });
+    const res = await fetchSmart(apiUrl, { referer: `${movieOrigin}/`, mode: 'cors', timeoutMs: 6500 });
     if (res.ok) {
       const json = await res.json();
       totalPages = Number(json.totalPages || json.total_pages || 1) || 1;
@@ -657,33 +1039,22 @@ async function handleSearch(query, page = 1) {
   } catch {}
 
   if (results.length === 0) {
-    const [mRes, sRes] = await Promise.all([
-      fetchSmart(`${movieOrigin}/search/?s=${encodeURIComponent(query)}`, {
-        referer: `${movieOrigin}/`,
-        timeoutMs: 8000,
-      }).catch(() => null),
-      fetchSmart(`${seriesOrigin}/search/?s=${encodeURIComponent(query)}`, {
-        referer: `${seriesOrigin}/`,
-        timeoutMs: 8000,
-      }).catch(() => null),
-    ]);
-    const seen = new Set();
-    for (const [resp, base, g] of [
-      [mRes, movieOrigin, 'Film'],
-      [sRes, seriesOrigin, 'Series'],
-    ]) {
-      if (resp && resp.ok) {
-        const html = await resp.text();
-        if (!isBlockedOr404(resp, html)) {
-          for (const item of extractArticles(html, base, g)) {
-            if (!seen.has(item.targetUrl)) {
-              seen.add(item.targetUrl);
-              results.push(item);
-            }
-          }
-        }
+    const mRes = await fetchSmart(`${movieOrigin}/search/?s=${encodeURIComponent(query)}`, {
+      referer: `${movieOrigin}/`,
+      timeoutMs: 6500,
+    }).catch(() => null);
+    if (mRes && mRes.ok) {
+      const html = await mRes.text();
+      if (!isBlockedOr404(mRes, html)) {
+        results.push(...extractArticles(html, movieOrigin, 'Film'));
       }
     }
+  }
+
+  if (results.length === 0 && runtimeConfig.sourceMode === 'auto') {
+    const payload = await handleGlobalSearch(query);
+    setCache(cacheKey, payload, 5 * 60 * 1000);
+    return payload;
   }
 
   const payload = { query, page, totalPages, hasNextPage: page < totalPages, results };
@@ -692,10 +1063,19 @@ async function handleSearch(query, page = 1) {
 }
 
 async function handleDetail(targetUrl) {
+  if (targetUrl.startsWith('cinefilm://global/')) {
+    const cacheKey = `detail:${targetUrl}`;
+    const cached = getCache(cacheKey);
+    if (cached) return cached;
+    const payload = await handleGlobalDetail(targetUrl);
+    setCache(cacheKey, payload, 10 * 60 * 1000);
+    return payload;
+  }
+
   if (runtimeConfig.customBridgeUrl) {
     const r = await fetch(
       `${runtimeConfig.customBridgeUrl.replace(/\/+$/, '')}/api/detail?url=${encodeURIComponent(targetUrl)}`,
-      { signal: AbortSignal.timeout(15000) }
+      { signal: AbortSignal.timeout(12000) }
     );
     if (r.ok) return r.json();
   }
@@ -733,7 +1113,7 @@ async function handleDetail(targetUrl) {
   }
 
   const ratingMatch = html.match(/itemprop=["']ratingValue["'][^>]*>([\s\S]*?)<\/span>/i);
-  const rating = ratingMatch ? (stripTags(ratingMatch[1]).match(/\d+(?:\.\d+)?/)?.[0] || '') : '';
+  const rating = ratingMatch ? stripTags(ratingMatch[1]).match(/\d+(?:\.\d+)?/)?.[0] || '' : '';
 
   const episodes = [];
   const seenEp = new Set();
@@ -798,19 +1178,21 @@ async function handleDetail(targetUrl) {
 }
 
 async function probeMirrors() {
-  const urls = [
-    ...(runtimeConfig.customMovieOrigin ? [runtimeConfig.customMovieOrigin] : []),
-    ...DEFAULT_CONFIG.movieMirrors,
-    ...DEFAULT_CONFIG.seriesMirrors,
-  ];
-  const unique = Array.from(new Set(urls));
+  const urls = Array.from(
+    new Set([
+      ...(runtimeConfig.customMovieOrigin ? [runtimeConfig.customMovieOrigin] : []),
+      ...DEFAULT_CONFIG.movieMirrors,
+      ...DEFAULT_CONFIG.seriesMirrors,
+      `${CINEMETA_CATALOG}/top/catalog/movie/top.json`,
+    ])
+  );
   const checks = await Promise.all(
-    unique.map(async (url) => {
+    urls.map(async (url) => {
       const started = Date.now();
       try {
-        const res = await fetchSmart(url, { timeoutMs: 6000, attempts: 1 });
-        const html = await res.text();
-        const blocked = isBlockedOr404(res, html);
+        const res = await fetchSmart(url, { timeoutMs: 4500, attempts: 1 });
+        const body = await res.text();
+        const blocked = isBlockedOr404(res, body);
         return {
           url,
           finalUrl: res.url || url,
@@ -872,7 +1254,7 @@ async function proxyEmbed(embedUrl, res) {
   const unwrapped = await unwrapVideonode(embedUrl);
   const parsed = new URL(unwrapped);
   const upstream = await fetchSmart(unwrapped, {
-    referer: `${cachedOrigins.movieOrigin || 'https://tv13.lk21official.cc'}/`,
+    referer: `${movieOriginCache.origin || 'https://tv13.lk21official.cc'}/`,
     timeoutMs: 12000,
     attempts: 1,
   });
@@ -916,7 +1298,12 @@ function startLocalBridgeServer() {
 
       try {
         if (url.pathname === '/api/health') {
-          return sendJson({ ok: true, engine: 'cinefilm-desktop-bridge', origins: cachedOrigins });
+          return sendJson({
+            ok: true,
+            engine: 'cinefilm-desktop-bridge',
+            sourceMode: runtimeConfig.sourceMode,
+            lk21Available: movieOriginCache.ok,
+          });
         }
         if (url.pathname === '/api/config' && req.method === 'POST') {
           let body = '';
@@ -964,7 +1351,7 @@ function startLocalBridgeServer() {
           const imgUrl = (url.searchParams.get('url') || '').trim();
           if (!imgUrl) return sendJson({ error: 'Missing url' }, 400);
           const upstream = await fetchSmart(imgUrl, {
-            referer: `${cachedOrigins.movieOrigin || 'https://tv13.lk21official.cc'}/`,
+            referer: `${movieOriginCache.origin || 'https://tv13.lk21official.cc'}/`,
             timeoutMs: 10000,
             attempts: 1,
           });

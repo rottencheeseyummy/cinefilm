@@ -99,6 +99,7 @@ export interface AppSettings {
   filmGrain: boolean;
   reducedMotion: boolean;
   autoPlayNext: boolean;
+  sourceMode: 'auto' | 'lk21' | 'global';
   customMovieMirror: string;
   customSeriesMirror: string;
   customBridgeUrl: string;

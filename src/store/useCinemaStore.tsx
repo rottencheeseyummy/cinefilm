@@ -112,10 +112,15 @@ export function CinemaProvider({ children }: { children: React.ReactNode }) {
     }
   }, [settings.theme, settings.filmGrain]);
 
-  // Sync mirror/bridge config to Electron/Native engine on boot & update
+  // Sync mirror/bridge/sourceMode config to Electron/Native engine on boot & update
   useEffect(() => {
     syncEngineSettings(settings);
-  }, [settings.customMovieMirror, settings.customSeriesMirror, settings.customBridgeUrl]);
+  }, [
+    settings.sourceMode,
+    settings.customMovieMirror,
+    settings.customSeriesMirror,
+    settings.customBridgeUrl,
+  ]);
 
   const toggleWatchlist = useCallback(
     (item: MovieItem) => {
