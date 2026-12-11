@@ -38,7 +38,7 @@ interface CinemetaItem {
   }>;
 }
 
-type FetchJsonFn = (url: string) => Promise<unknown>;
+type FetchJsonFn = (url: string, timeoutMs?: number) => Promise<unknown>;
 
 function toMovieItem(m: CinemetaItem, defaultType: 'movie' | 'series'): MovieItem | null {
   const imdbId = m.imdb_id || m.id || '';
@@ -296,10 +296,13 @@ export async function fetchGlobalDetail(
   const reqSeason = Number(m[3] || 1);
   const reqEpisode = Number(m[4] || 1);
 
-  const data = (await fetchJson(`${META_HOST}/meta/${type}/${encodeURIComponent(imdbId)}.json`)) as {
-    meta?: CinemetaItem;
-  };
-  const meta = data.meta || {};
+  let meta: CinemetaItem = {};
+  try {
+    const data = (await fetchJson(`${META_HOST}/meta/${type}/${encodeURIComponent(imdbId)}.json`, 4500)) as {
+      meta?: CinemetaItem;
+    };
+    meta = data.meta || {};
+  } catch {}
   const isSeries = type === 'series';
 
   const episodes: EpisodeItem[] = [];
@@ -334,7 +337,8 @@ export async function fetchGlobalDetail(
   if (primaryGenre) {
     try {
       const relRes = (await fetchJson(
-        `${CATALOG_HOST}/top/catalog/${type}/top/genre=${encodeURIComponent(primaryGenre)}.json`
+        `${CATALOG_HOST}/top/catalog/${type}/top/genre=${encodeURIComponent(primaryGenre)}.json`,
+        2200
       )) as { metas?: CinemetaItem[] };
       related = (relRes.metas || [])
         .map((x) => toMovieItem(x, type))

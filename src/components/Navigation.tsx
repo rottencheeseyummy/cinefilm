@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
-import { Compass, Film, Bookmark, SlidersHorizontal, Search, Palette } from 'lucide-react';
+import { Compass, Film, Bookmark, SlidersHorizontal, Search, Palette, Tv } from 'lucide-react';
 import { useCinema } from '../store/useCinemaStore';
-import type { NavTab } from '../types/cinema';
+import type { NavTab, SourceMode } from '../types/cinema';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Film }> = [
   { id: 'home', label: 'Beranda', icon: Film },
@@ -11,10 +11,25 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Film }> = [
   { id: 'settings', label: 'Pengaturan', icon: SlidersHorizontal },
 ];
 
+const SOURCE_ORDER: SourceMode[] = ['auto', 'klik21', 'lk21', 'global'];
+const SOURCE_SHORT: Record<SourceMode, string> = {
+  auto: 'Auto',
+  klik21: 'Klik21',
+  lk21: 'LK21',
+  global: 'Global',
+};
+
 export function Navigation() {
-  const { tab, setTab, setSearchOpen, cycleTheme } = useCinema();
+  const { tab, setTab, setSearchOpen, cycleTheme, settings, updateSettings, showToast } = useCinema();
   const [scrolled, setScrolled] = useState(false);
   const isElectron = Boolean(window.cinefilmDesktop?.isElectron);
+
+  const cycleSource = () => {
+    const idx = SOURCE_ORDER.indexOf(settings.sourceMode);
+    const next = SOURCE_ORDER[(idx + 1) % SOURCE_ORDER.length];
+    updateSettings({ sourceMode: next });
+    showToast(`Sumber: ${SOURCE_SHORT[next]}`);
+  };
 
   useEffect(() => {
     const onScroll = () => setScrolled(window.scrollY > 24);
@@ -85,6 +100,37 @@ export function Navigation() {
 
           {/* Right Quick Actions */}
           <div className="flex items-center gap-2">
+            <button
+              onClick={cycleSource}
+              title="Ganti Sumber (Auto / Klik21 / LK21 / Global)"
+              className="hidden h-10 items-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-colors hover:border-[var(--accent)] sm:inline-flex"
+              style={{
+                backgroundColor: 'var(--bg-glass)',
+                borderColor: 'var(--line)',
+                color: 'var(--accent)',
+              }}
+            >
+              <span>{SOURCE_SHORT[settings.sourceMode]}</span>
+            </button>
+
+            <button
+              onClick={() => {
+                const next = !settings.tvMode;
+                updateSettings({ tvMode: next });
+                showToast(next ? 'Mode Android TV (D-Pad) Aktif' : 'Mode TV Dimatikan');
+              }}
+              title="Toggle Mode Android TV (D-Pad)"
+              aria-label="Mode Android TV"
+              className="hidden h-10 w-10 items-center justify-center rounded-full border transition-colors sm:flex"
+              style={{
+                backgroundColor: settings.tvMode ? 'var(--accent)' : 'var(--bg-glass)',
+                borderColor: settings.tvMode ? 'var(--accent)' : 'var(--line)',
+                color: settings.tvMode ? 'var(--accent-fg)' : 'var(--fg)',
+              }}
+            >
+              <Tv className="h-4 w-4" />
+            </button>
+
             <button
               onClick={() => setSearchOpen(true)}
               className="flex h-10 items-center gap-2.5 rounded-full border px-3.5 text-sm transition-colors hover:border-[var(--line-strong)]"

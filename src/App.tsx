@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { App as CapApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import { CinemaProvider, useCinema } from './store/useCinemaStore';
+import { useTvNavigation } from './hooks/useTvNavigation';
 import { TitleBar } from './components/TitleBar';
 import { Navigation } from './components/Navigation';
 import { CurtainSplash } from './components/CurtainSplash';
@@ -24,11 +25,21 @@ function CinefilmShell() {
     closeMovie,
     playback,
     stopPlayback,
+    settings,
     toast,
   } = useCinema();
 
   const [splashVisible, setSplashVisible] = useState(true);
   const [explorePath, setExplorePath] = useState<string>('/latest');
+
+  const handleBackNavigation = useCallback(() => {
+    if (playback) stopPlayback();
+    else if (searchOpen) setSearchOpen(false);
+    else if (selectedMovie) closeMovie();
+    else if (tab !== 'home') setTab('home');
+  }, [playback, searchOpen, selectedMovie, tab, stopPlayback, setSearchOpen, closeMovie, setTab]);
+
+  useTvNavigation(settings.tvMode, handleBackNavigation);
 
   useEffect(() => {
     const t = setTimeout(() => setSplashVisible(false), 680);

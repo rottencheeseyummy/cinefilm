@@ -1,7 +1,17 @@
 const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
 const { URL } = require('node:url');
 
+const WEBSITE_JSON_URL = 'https://raw.githubusercontent.com/Asm0d3usX/CloudX/builds/Website.json';
+
 const DEFAULT_CONFIG = {
+  klik21Mirrors: [
+    'https://klikxxi.app',
+    'https://klikxxi.shop',
+    'https://new13.savefilm21info.com',
+    'https://new39.ngefilm.site',
+  ],
   movieMirrors: [
     'https://lk21.de',
     'https://tv13.lk21official.cc',
@@ -28,13 +38,16 @@ const USER_AGENTS = [
 
 let uaCursor = 0;
 let runtimeConfig = {
-  sourceMode: 'auto',
+  sourceMode: 'auto', // 'auto' | 'klik21' | 'lk21' | 'global'
+  customKlik21Origin: '',
   customMovieOrigin: '',
   customSeriesOrigin: '',
   customBridgeUrl: '',
 };
-let movieOriginCache = { origin: '', ok: false, checkedAt: 0 };
-let seriesOriginCache = { origin: '', ok: false, checkedAt: 0 };
+
+let klik21OriginCache = { origin: '', ok: false, checkedAt: 0 };
+let lk21MovieCache = { origin: '', ok: false, checkedAt: 0, initialHtml: '' };
+let lk21SeriesCache = { origin: '', ok: false, checkedAt: 0 };
 let cachedSearchMeta = {
   searchApiUrl: DEFAULT_CONFIG.searchApiUrl,
   thumbnailBaseUrl: DEFAULT_CONFIG.thumbnailBaseUrl,
@@ -44,12 +57,10 @@ let cachedSearchMeta = {
 const memCache = new Map();
 
 function setRuntimeConfig(partial = {}) {
-  runtimeConfig = {
-    ...runtimeConfig,
-    ...partial,
-  };
-  movieOriginCache = { origin: '', ok: false, checkedAt: 0 };
-  seriesOriginCache = { origin: '', ok: false, checkedAt: 0 };
+  runtimeConfig = { ...runtimeConfig, ...partial };
+  klik21OriginCache = { origin: '', ok: false, checkedAt: 0 };
+  lk21MovieCache = { origin: '', ok: false, checkedAt: 0, initialHtml: '' };
+  lk21SeriesCache = { origin: '', ok: false, checkedAt: 0 };
   memCache.clear();
 }
 
@@ -107,11 +118,10 @@ function getAttr(tagHtml, name) {
 function resolveAbs(base, raw) {
   if (!raw) return '';
   const val = raw.trim();
-  if (!val || val.startsWith('data:') || val.startsWith('javascript:') || val.startsWith('#')) {
-    return '';
-  }
+  if (!val || val.startsWith('data:') || val.startsWith('javascript:') || val.startsWith('#')) return '';
+  const fixed = val.startsWith('//') ? `https:${val}` : val;
   try {
-    return new URL(val, base).toString();
+    return new URL(fixed, base).toString();
   } catch {
     return '';
   }
@@ -121,19 +131,17 @@ function buildHeaders(targetUrl, referer, offset = 0, mode = 'document') {
   const headers = {
     'user-agent': nextUa(offset),
     'accept-language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
+    accept:
+      mode === 'document'
+        ? 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+        : 'application/json,text/plain,*/*',
   };
-  headers['accept'] =
-    mode === 'document'
-      ? 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
-      : 'application/json,text/plain,*/*';
   if (referer) {
     headers['referer'] = referer;
     try {
       const refOrigin = new URL(referer).origin;
       const tgtOrigin = new URL(targetUrl).origin;
-      if (mode === 'cors' || refOrigin === tgtOrigin) {
-        headers['origin'] = refOrigin;
-      }
+      if (mode === 'cors' || refOrigin === tgtOrigin) headers['origin'] = refOrigin;
     } catch {}
   }
   return headers;
@@ -144,7 +152,6 @@ async function fetchSmart(targetUrl, opts = {}) {
   const timeoutMs = opts.timeoutMs ?? 8000;
   let lastRes = null;
   let lastErr = null;
-
   for (let i = 0; i < attempts; i++) {
     const headers = {
       ...buildHeaders(targetUrl, opts.referer, i, opts.mode || 'document'),
@@ -177,18 +184,17 @@ function isBlockedOr404(res, html) {
   return false;
 }
 
-// Fast parallel race across LK21 mirrors (max 3.5s total instead of 42s sequential!)
-async function raceWorkingMirror(candidates) {
+async function raceWorkingMirror(candidates, timeoutMs = 4500) {
   const checks = candidates.map(async (raw) => {
     const origin = new URL(raw).origin;
-    const res = await fetchSmart(origin, { timeoutMs: 3500, attempts: 1 });
+    const res = await fetchSmart(origin, { timeoutMs, attempts: 1 });
     const html = await res.text();
-    if (isBlockedOr404(res, html)) {
-      throw new Error(`Blocked ${res.status}`);
+    if (isBlockedOr404(res, html)) throw new Error(`Blocked ${res.status}`);
+    if (!/<article\b/i.test(html) && !/klikxxi|gmr-|muvipro|lk21|nontondrama/i.test(html)) {
+      throw new Error('Not a movie catalog page');
     }
     return { origin: new URL(res.url || origin).origin, html };
   });
-
   try {
     return await Promise.any(checks);
   } catch {
@@ -196,200 +202,152 @@ async function raceWorkingMirror(candidates) {
   }
 }
 
-async function resolveMovieOrigin() {
-  if (movieOriginCache.checkedAt && Date.now() - movieOriginCache.checkedAt < 5 * 60 * 1000) {
-    return movieOriginCache;
-  }
-  const candidates = [
-    ...(runtimeConfig.customMovieOrigin ? [runtimeConfig.customMovieOrigin] : []),
-    ...DEFAULT_CONFIG.movieMirrors,
+// ===================== KLIK21 / KLIKXXI ENGINE =====================
+async function discoverKlik21Domains() {
+  const list = [
+    ...(runtimeConfig.customKlik21Origin ? [runtimeConfig.customKlik21Origin] : []),
+    ...DEFAULT_CONFIG.klik21Mirrors,
   ];
-  const hit = await raceWorkingMirror(candidates);
-  movieOriginCache = {
+  try {
+    const r = await fetch(WEBSITE_JSON_URL, { signal: AbortSignal.timeout(2500) });
+    if (r.ok) {
+      const j = await r.json();
+      const dynamic = [...(j.klikxxi || []), ...(j.savefilm || []), ...(j.ngefilm || [])];
+      for (const d of dynamic) {
+        if (typeof d === 'string' && /^https?:\/\//i.test(d) && !list.includes(d)) list.push(d);
+      }
+    }
+  } catch {}
+  return Array.from(new Set(list));
+}
+
+async function resolveKlik21Origin() {
+  if (klik21OriginCache.checkedAt && Date.now() - klik21OriginCache.checkedAt < 5 * 60 * 1000) {
+    return klik21OriginCache;
+  }
+  const candidates = await discoverKlik21Domains();
+  // Prefer actual klikxxi first in a quick race, then GMR mirrors
+  const primary = candidates.filter((u) => /klik/i.test(u));
+  const secondary = candidates.filter((u) => !/klik/i.test(u));
+  let hit = primary.length ? await raceWorkingMirror(primary, 5500) : null;
+  if (!hit && secondary.length) hit = await raceWorkingMirror(secondary, 4500);
+  klik21OriginCache = {
     origin: hit ? hit.origin : '',
     ok: Boolean(hit),
     checkedAt: Date.now(),
-    initialHtml: hit ? hit.html : '',
   };
-  return movieOriginCache;
+  return klik21OriginCache;
 }
 
-async function resolveSeriesOrigin() {
-  if (seriesOriginCache.checkedAt && Date.now() - seriesOriginCache.checkedAt < 5 * 60 * 1000) {
-    return seriesOriginCache;
+function extractKlik21BestImage(imgTag, baseUrl) {
+  const firstFromSet = (s) => (s || '').split(',')[0]?.trim().split(/\s+/)[0] || '';
+  const raw =
+    firstFromSet(getAttr(imgTag, 'data-lazy-srcset')) ||
+    getAttr(imgTag, 'data-lazy-src') ||
+    firstFromSet(getAttr(imgTag, 'data-srcset')) ||
+    getAttr(imgTag, 'data-src') ||
+    firstFromSet(getAttr(imgTag, 'srcset')) ||
+    ((src) => (src && !src.startsWith('data:') ? src : ''))(getAttr(imgTag, 'src'));
+  return resolveAbs(baseUrl, raw);
+}
+
+function parseKlik21Articles(html, baseUrl, defaultGenre = 'Film') {
+  const items = [];
+  const seen = new Set();
+  const blocks = html.match(/<article\b[\s\S]*?<\/article>/gi) || [];
+
+  for (const block of blocks) {
+    const thumbArea =
+      block.match(/<div[^>]*class=["'][^"']*content-thumbnail[^"']*["'][^>]*>[\s\S]*?<\/div>/i)?.[0] || block;
+    const linkTag = thumbArea.match(/<a\b[^>]*href=["'][^"']+["'][^>]*>/i)?.[0] || '';
+    const targetUrl = resolveAbs(baseUrl, getAttr(linkTag, 'href'));
+    if (!targetUrl || seen.has(targetUrl)) continue;
+
+    const h2Match = block.match(/<h2[^>]*class=["'][^"']*entry-title[^"']*["'][^>]*>([\s\S]*?)<\/h2>/i);
+    const titleFromLink = getAttr(linkTag, 'title').replace(/^Permalink to:\s*/i, '').trim();
+    const title = (h2Match ? stripTags(h2Match[1]) : '') || titleFromLink;
+    if (!title) continue;
+
+    const imgTag = thumbArea.match(/<img\b[^>]*>/i)?.[0] || block.match(/<img\b[^>]*>/i)?.[0] || '';
+    const poster = extractKlik21BestImage(imgTag, baseUrl);
+    if (!poster) continue;
+
+    const qMatch = block.match(/<div[^>]*class=["'][^"']*gmr-quality-item[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
+    const qualityRaw = qMatch ? stripTags(qMatch[1]).replace(/^-+|-+$/g, '').trim() : '';
+
+    const epMatch = block.match(/<div[^>]*class=["'][^"']*gmr-numbeps[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
+    const epsText = epMatch ? stripTags(epMatch[1]).replace(/\s+/g, ' ').trim() : '';
+
+    const rMatch = block.match(/<div[^>]*class=["'][^"']*gmr-rating-item[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
+    const ratingNum = rMatch ? stripTags(rMatch[1]).match(/\d+(?:\.\d+)?/)?.[0] || '' : '';
+
+    const dMatch = block.match(/<div[^>]*class=["'][^"']*gmr-duration-item[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
+    const duration = dMatch ? stripTags(dMatch[1]) : '';
+
+    const yearMatch = title.match(/\b(19\d{2}|20\d{2})\b/);
+    const isSeries =
+      Boolean(epsText) || /\/tv\//i.test(targetUrl) || defaultGenre.toLowerCase().includes('series');
+
+    seen.add(targetUrl);
+    items.push({
+      id: hashId(targetUrl),
+      title: title.replace(/\s*\(\d{4}\)\s*$/, '').trim(),
+      poster,
+      rating: ratingNum,
+      quality: qualityRaw || (epsText ? `EPS ${epsText}` : isSeries ? 'SERIES' : 'HD'),
+      year: yearMatch ? yearMatch[1] : '',
+      genre: defaultGenre,
+      duration: duration || undefined,
+      targetUrl,
+      isSeries,
+    });
   }
-  const candidates = [
-    ...(runtimeConfig.customSeriesOrigin ? [runtimeConfig.customSeriesOrigin] : []),
-    ...DEFAULT_CONFIG.seriesMirrors,
+  return items;
+}
+
+async function handleKlik21Home() {
+  const probe = await resolveKlik21Origin();
+  if (!probe.ok) throw new Error('Klik21 tidak merespons di jaringan ini.');
+  const origin = probe.origin;
+
+  const sections = [
+    { title: 'Rilis Terbaru 2026', path: '/year/2026/page/1/' },
+    { title: 'TV Series & Drakor', path: '/tv/page/1/' },
+    { title: 'Aksi Pilihan', path: '/category/action/page/1/' },
+    { title: 'Horor & Thriller', path: '/category/horror/page/1/' },
+    { title: 'Drama & Romansa', path: '/category/drama/page/1/' },
   ];
-  const hit = await raceWorkingMirror(candidates);
-  seriesOriginCache = {
-    origin: hit ? hit.origin : '',
-    ok: Boolean(hit),
-    checkedAt: Date.now(),
-  };
-  return seriesOriginCache;
-}
 
-// ===================== GLOBAL CINEMA FAILOVER (LIVE CINEMETA + VERIFIED MULTI-SERVER) =====================
-async function fetchJsonFast(url) {
-  const res = await fetch(url, {
-    redirect: 'follow',
-    headers: { 'user-agent': nextUa(), accept: 'application/json' },
-    signal: AbortSignal.timeout(9000),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
-}
+  const settled = await Promise.allSettled(
+    sections.map(async (s) => {
+      const res = await fetchSmart(`${origin}${s.path}`, { referer: `${origin}/`, timeoutMs: 8000 });
+      const html = await res.text();
+      if (isBlockedOr404(res, html)) throw new Error(`HTTP ${res.status}`);
+      const items = parseKlik21Articles(html, res.url || `${origin}${s.path}`, s.title);
+      return { title: s.title, items };
+    })
+  );
 
-function mapCinemetaItem(m, defaultType) {
-  const imdbId = m.imdb_id || m.id || '';
-  if (!imdbId || !m.name) return null;
-  const isSeries = (m.type || defaultType) === 'series';
-  const yearRaw = m.releaseInfo || (m.released ? String(m.released).slice(0, 4) : '');
-  const year = (String(yearRaw).match(/\d{4}/) || [''])[0];
-  const genres = m.genres || m.genre || [];
-  const poster =
-    m.poster || `https://images.metahub.space/poster/medium/${encodeURIComponent(imdbId)}/img`;
-  return {
-    id: imdbId,
-    title: m.name,
-    poster,
-    rating: m.imdbRating ? String(m.imdbRating) : '',
-    quality: isSeries ? 'SERIES HD' : 'HD 1080p',
-    year,
-    genre: genres[0] || (isSeries ? 'Series' : 'Film'),
-    duration: m.runtime || undefined,
-    targetUrl: `cinefilm://global/${isSeries ? 'series' : 'movie'}/${imdbId}`,
-    isSeries,
-  };
-}
+  const categories = settled
+    .filter((r) => r.status === 'fulfilled' && r.value.items.length > 0)
+    .map((r) => r.value);
 
-function buildGlobalServers(imdbId, isSeries, season = 1, episode = 1) {
-  if (isSeries) {
-    return [
-      {
-        label: 'NontonGo (Sub Indo)',
-        url: `https://www.NontonGo.win/embed/tv/${imdbId}/${season}/${episode}`,
-        resolvedUrl: `https://www.NontonGo.win/embed/tv/${imdbId}/${season}/${episode}`,
-        mode: 'direct-iframe',
-        valid: true,
-      },
-      {
-        label: 'VidSrc NL',
-        url: `https://vidsrc.nl/embed/tv/${imdbId}/${season}/${episode}`,
-        resolvedUrl: `https://vidsrc.nl/embed/tv/${imdbId}/${season}/${episode}`,
-        mode: 'direct-iframe',
-        valid: true,
-      },
-      {
-        label: 'Embed.su',
-        url: `https://embed.su/embed/tv/${imdbId}/${season}/${episode}`,
-        resolvedUrl: `https://embed.su/embed/tv/${imdbId}/${season}/${episode}`,
-        mode: 'direct-iframe',
-        valid: true,
-      },
-      {
-        label: 'VidSrc To',
-        url: `https://vidsrc.to/embed/tv/${imdbId}/${season}/${episode}`,
-        resolvedUrl: `https://vidsrc.to/embed/tv/${imdbId}/${season}/${episode}`,
-        mode: 'direct-iframe',
-        valid: true,
-      },
-      {
-        label: '2Embed',
-        url: `https://www.2embed.cc/embedtv/${imdbId}&s=${season}&e=${episode}`,
-        resolvedUrl: `https://www.2embed.cc/embedtv/${imdbId}&s=${season}&e=${episode}`,
-        mode: 'direct-iframe',
-        valid: true,
-      },
-      {
-        label: 'VidSrc Net',
-        url: `https://vidsrc.net/embed/tv/${imdbId}/${season}/${episode}`,
-        resolvedUrl: `https://vidsrc.net/embed/tv/${imdbId}/${season}/${episode}`,
-        mode: 'direct-iframe',
-        valid: true,
-      },
-    ];
+  if (categories.length === 0) {
+    const rootRes = await fetchSmart(origin, { timeoutMs: 8000 });
+    const rootHtml = await rootRes.text();
+    const fallbackItems = parseKlik21Articles(rootHtml, origin, 'Terbaru');
+    if (fallbackItems.length > 0) categories.push({ title: 'Terbaru di Klik21', items: fallbackItems });
   }
-  return [
-    {
-      label: 'NontonGo (Sub Indo)',
-      url: `https://www.NontonGo.win/embed/movie/${imdbId}`,
-      resolvedUrl: `https://www.NontonGo.win/embed/movie/${imdbId}`,
-      mode: 'direct-iframe',
-      valid: true,
-    },
-    {
-      label: 'VidSrc NL',
-      url: `https://vidsrc.nl/embed/movie/${imdbId}`,
-      resolvedUrl: `https://vidsrc.nl/embed/movie/${imdbId}`,
-      mode: 'direct-iframe',
-      valid: true,
-    },
-    {
-      label: 'Embed.su',
-      url: `https://embed.su/embed/movie/${imdbId}`,
-      resolvedUrl: `https://embed.su/embed/movie/${imdbId}`,
-      mode: 'direct-iframe',
-      valid: true,
-    },
-    {
-      label: 'VidSrc To',
-      url: `https://vidsrc.to/embed/movie/${imdbId}`,
-      resolvedUrl: `https://vidsrc.to/embed/movie/${imdbId}`,
-      mode: 'direct-iframe',
-      valid: true,
-    },
-    {
-      label: '2Embed',
-      url: `https://www.2embed.cc/embed/${imdbId}`,
-      resolvedUrl: `https://www.2embed.cc/embed/${imdbId}`,
-      mode: 'direct-iframe',
-      valid: true,
-    },
-    {
-      label: 'VidSrc Net',
-      url: `https://vidsrc.net/embed/movie/${imdbId}`,
-      resolvedUrl: `https://vidsrc.net/embed/movie/${imdbId}`,
-      mode: 'direct-iframe',
-      valid: true,
-    },
-  ];
-}
 
-async function handleGlobalHome() {
-  const [topMovies, ratedMovies, topSeries, actionMovies, horrorMovies] = await Promise.all([
-    fetchJsonFast(`${CINEMETA_CATALOG}/top/catalog/movie/top.json`).catch(() => ({ metas: [] })),
-    fetchJsonFast(`${CINEMETA_CATALOG}/imdbRating/catalog/movie/imdbRating.json`).catch(() => ({ metas: [] })),
-    fetchJsonFast(`${CINEMETA_CATALOG}/top/catalog/series/top.json`).catch(() => ({ metas: [] })),
-    fetchJsonFast(`${CINEMETA_CATALOG}/top/catalog/movie/top/genre=Action.json`).catch(() => ({ metas: [] })),
-    fetchJsonFast(`${CINEMETA_CATALOG}/top/catalog/movie/top/genre=Horror.json`).catch(() => ({ metas: [] })),
-  ]);
+  if (categories.length === 0) throw new Error('Katalog Klik21 kosong');
 
-  const toList = (res, type, limit = 20) =>
-    (res?.metas || [])
-      .slice(0, limit)
-      .map((m) => mapCinemetaItem(m, type))
-      .filter(Boolean);
+  const heroPool = categories
+    .flatMap((c) => c.items)
+    .filter((i, idx, arr) => arr.findIndex((x) => x.targetUrl === i.targetUrl) === idx)
+    .slice(0, 10);
 
-  const trending = toList(topMovies, 'movie', 24);
-  const topRated = toList(ratedMovies, 'movie', 20);
-  const series = toList(topSeries, 'series', 20);
-  const action = toList(actionMovies, 'movie', 20);
-  const horror = toList(horrorMovies, 'movie', 20);
-
-  const categories = [
-    { title: 'Populer Sekarang', items: trending },
-    { title: 'Rating Tertinggi', items: topRated },
-    { title: 'Series & Drama Populer', items: series },
-    { title: 'Aksi Pilihan', items: action },
-    { title: 'Horor & Thriller', items: horror },
-  ].filter((c) => c.items.length > 0);
-
-  const heroPool = trending.slice(0, 10);
   return {
-    targetUrl: 'Global Cinema Failover (LK21 dibatasi di jaringan ini)',
+    targetUrl: `${origin} (Klik21 Live)`,
     scrapedAt: new Date().toISOString(),
     heroFeatured: heroPool[0] || null,
     heroPool,
@@ -397,165 +355,312 @@ async function handleGlobalHome() {
   };
 }
 
-const GENRE_MAP = {
-  action: 'Action',
-  adventure: 'Adventure',
-  animation: 'Animation',
-  comedy: 'Comedy',
-  crime: 'Crime',
-  documentary: 'Documentary',
-  drama: 'Drama',
-  family: 'Family',
-  fantasy: 'Fantasy',
-  horror: 'Horror',
-  mystery: 'Mystery',
-  romance: 'Romance',
-  'sci-fi': 'Sci-Fi',
-  thriller: 'Thriller',
-  war: 'War',
+const KLIK21_GENRE_MAP = {
+  action: 'action',
+  adventure: 'adventure',
+  animation: 'cartoon',
+  comedy: 'comedy',
+  crime: 'crime',
+  documentary: 'documentary',
+  drama: 'drama',
+  family: 'family',
+  fantasy: 'fantasy',
+  horror: 'horror',
+  mystery: 'mystery',
+  romance: 'roman',
+  'sci-fi': 'science-fiction',
+  thriller: 'thriller',
+  war: 'war',
 };
 
-async function handleGlobalCatalog(rawPath, page = 1) {
+async function handleKlik21Catalog(rawPath, page = 1) {
+  const probe = await resolveKlik21Origin();
+  if (!probe.ok) throw new Error('Klik21 tidak merespons di jaringan ini.');
+  const origin = probe.origin;
   const clean = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
-  const isSeries = /^\/(series|nontondrama)/i.test(clean);
-  const type = isSeries ? 'series' : 'movie';
 
-  let url = `${CINEMETA_CATALOG}/top/catalog/${type}/top.json`;
-  if (/^\/rating/i.test(clean)) {
-    url = `${CINEMETA_CATALOG}/imdbRating/catalog/movie/imdbRating.json`;
+  let route = `/year/2026/page/${page}/`;
+  let label = 'Terbaru';
+  if (/^\/(series|nontondrama|tv)/i.test(clean)) {
+    route = `/tv/page/${page}/`;
+    label = 'TV Series';
+  } else if (/^\/populer/i.test(clean) || /^\/rating/i.test(clean)) {
+    route = `/best-rating/page/${page}/`;
+    label = 'Rating Tertinggi';
+  } else if (/^\/release/i.test(clean) || /^\/latest/i.test(clean)) {
+    route = `/year/2026/page/${page}/`;
+    label = 'Terbaru';
+  } else if (/^\/year\/(\d{4})/i.test(clean)) {
+    const yr = clean.match(/^\/year\/(\d{4})/i)[1];
+    route = `/year/${yr}/page/${page}/`;
+    label = `Tahun ${yr}`;
+  } else if (/^\/country\/([^/]+)/i.test(clean)) {
+    const c = clean.match(/^\/country\/([^/]+)/i)[1];
+    route = `/country/${c}/page/${page}/`;
+    label = c;
   } else if (/^\/genre\/([^/]+)/i.test(clean)) {
-    const slug = (clean.match(/^\/genre\/([^/]+)/i)?.[1] || '').toLowerCase();
-    const gName = GENRE_MAP[slug] || 'Action';
-    url = `${CINEMETA_CATALOG}/top/catalog/movie/top/genre=${encodeURIComponent(gName)}.json`;
+    const g = clean.match(/^\/genre\/([^/]+)/i)[1].toLowerCase();
+    const mapped = KLIK21_GENRE_MAP[g] || g;
+    route = `/category/${mapped}/page/${page}/`;
+    label = g;
   }
 
-  const data = await fetchJsonFast(url);
-  let all = (data.metas || []).map((m) => mapCinemetaItem(m, type)).filter(Boolean);
+  let res = await fetchSmart(`${origin}${route}`, { referer: `${origin}/`, timeoutMs: 8500 });
+  let html = await res.text();
+  if (isBlockedOr404(res, html) && route.startsWith('/best-rating')) {
+    res = await fetchSmart(`${origin}/page/${page}/`, { referer: `${origin}/`, timeoutMs: 8500 });
+    html = await res.text();
+  }
+  if (isBlockedOr404(res, html)) throw new Error(`Klik21 catalog HTTP ${res.status}`);
 
-  if (/^\/year\/(\d{4})/i.test(clean)) {
-    const yr = clean.match(/^\/year\/(\d{4})/i)?.[1];
-    const filtered = all.filter((m) => m.year === yr);
-    if (filtered.length > 0) all = filtered;
+  const items = parseKlik21Articles(html, res.url || `${origin}${route}`, label);
+  const hasNextPage = /class=["'][^"']*next\b[^"']*["']/i.test(html) || items.length >= 16;
+  return { path: clean, page, hasNextPage, items };
+}
+
+async function handleKlik21Search(query) {
+  const probe = await resolveKlik21Origin();
+  if (!probe.ok) throw new Error('Klik21 tidak merespons di jaringan ini.');
+  const origin = probe.origin;
+  const searchUrl = `${origin}/?s=${encodeURIComponent(query)}&post_type[]=post&post_type[]=tv`;
+  const res = await fetchSmart(searchUrl, { referer: `${origin}/`, timeoutMs: 8500 });
+  const html = await res.text();
+  if (isBlockedOr404(res, html)) throw new Error(`Klik21 search HTTP ${res.status}`);
+  const results = parseKlik21Articles(html, res.url || searchUrl, 'Klik21');
+  return { query, page: 1, totalPages: 1, hasNextPage: false, results };
+}
+
+function classifyKlik21ServerName(url, fallbackLabel) {
+  const u = url.toLowerCase();
+  if (u.includes('streamasia')) return 'StreamAsia (Clean HD)';
+  if (u.includes('hexload')) return 'Hexload HD';
+  if (u.includes('voe.')) return 'Voe HD';
+  if (u.includes('luplay')) return 'LuPlay HD';
+  if (u.includes('filemoon')) return 'Filemoon';
+  if (u.includes('turbovip') || u.includes('emturbovid')) return 'TurboVIP';
+  if (u.includes('hydrax') || u.includes('abyss')) return 'HydraX';
+  return fallbackLabel;
+}
+
+async function extractKlik21ServersFromHtml(html, finalUrl) {
+  const origin = new URL(finalUrl).origin;
+  const postId = html.match(/id=["']muvipro_player_content_id["'][^>]*data-id=["'](\d+)["']/i)?.[1] || '';
+  const tabIds = Array.from(
+    new Set(
+      [...html.matchAll(/<div[^>]*class=["'][^"']*tab-content-ajax[^"']*["'][^>]*>/gi)]
+        .map((m) => getAttr(m[0], 'id'))
+        .filter(Boolean)
+    )
+  );
+
+  const tabLabels = {};
+  const tabListHtml = html.match(/<ul[^>]*muvipro-player-tabs[^>]*>[\s\S]*?<\/ul>/i)?.[0] || '';
+  for (const a of tabListHtml.match(/<a\b[^>]*>[\s\S]*?<\/a>/gi) || []) {
+    const href = getAttr(a, 'href').replace(/^#/, '');
+    const lbl = stripTags(a);
+    if (href && lbl) tabLabels[href] = lbl;
   }
 
-  const pageSize = 24;
-  const start = (page - 1) * pageSize;
-  return {
-    path: clean,
-    page,
-    hasNextPage: start + pageSize < all.length,
-    items: all.slice(start, start + pageSize),
-  };
+  const servers = [];
+  const seen = new Set();
+
+  if (postId && tabIds.length > 0) {
+    const settled = await Promise.allSettled(
+      tabIds.slice(0, 6).map(async (tab, idx) => {
+        const ar = await fetchSmart(`${origin}/wp-admin/admin-ajax.php`, {
+          method: 'POST',
+          referer: finalUrl,
+          mode: 'cors',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: `action=muvipro_player_content&tab=${encodeURIComponent(tab)}&post_id=${encodeURIComponent(postId)}`,
+          timeoutMs: 6000,
+        });
+        if (!ar.ok) return null;
+        const txt = await ar.text();
+        const iframeTag = txt.match(/<iframe\b[^>]*>/i)?.[0] || '';
+        if (!iframeTag) return null;
+        const raw =
+          getAttr(iframeTag, 'data-litespeed-src') ||
+          getAttr(iframeTag, 'data-src') ||
+          getAttr(iframeTag, 'src');
+        const url = resolveAbs(finalUrl, raw);
+        if (!url || /youtube\.com|youtu\.be/i.test(url)) return null;
+        return {
+          label: classifyKlik21ServerName(url, tabLabels[tab] || `Server ${idx + 1}`),
+          url,
+          resolvedUrl: url,
+          mode: 'direct-iframe',
+          valid: true,
+        };
+      })
+    );
+    for (const r of settled) {
+      if (r.status === 'fulfilled' && r.value && !seen.has(r.value.url)) {
+        seen.add(r.value.url);
+        servers.push(r.value);
+      }
+    }
+  }
+
+  // Inline iframe fallback
+  if (servers.length === 0) {
+    for (const m of html.matchAll(/<iframe\b[^>]*>/gi)) {
+      const raw = getAttr(m[0], 'data-litespeed-src') || getAttr(m[0], 'data-src') || getAttr(m[0], 'src');
+      const url = resolveAbs(finalUrl, raw);
+      if (url && !seen.has(url) && !/youtube\.com|youtu\.be|facebook|disqus/i.test(url)) {
+        seen.add(url);
+        servers.push({
+          label: classifyKlik21ServerName(url, `Server ${servers.length + 1}`),
+          url,
+          resolvedUrl: url,
+          mode: 'direct-iframe',
+          valid: true,
+        });
+      }
+    }
+  }
+
+  // Prioritize StreamAsia Clean HD first!
+  const rank = (s) =>
+    /streamasia/i.test(s.url) ? 0 : /hexload/i.test(s.url) ? 1 : /voe\./i.test(s.url) ? 2 : 3;
+  servers.sort((a, b) => rank(a) - rank(b));
+  return servers;
 }
 
-async function handleGlobalSearch(query) {
-  const q = encodeURIComponent(query.trim());
-  const [mRes, sRes] = await Promise.all([
-    fetchJsonFast(`${CINEMETA_META}/catalog/movie/top/search=${q}.json`).catch(() => ({ metas: [] })),
-    fetchJsonFast(`${CINEMETA_META}/catalog/series/top/search=${q}.json`).catch(() => ({ metas: [] })),
-  ]);
-  const movies = (mRes?.metas || []).map((m) => mapCinemetaItem(m, 'movie')).filter(Boolean);
-  const series = (sRes?.metas || []).map((m) => mapCinemetaItem(m, 'series')).filter(Boolean);
-  return {
-    query,
-    page: 1,
-    totalPages: 1,
-    hasNextPage: false,
-    results: [...movies.slice(0, 18), ...series.slice(0, 12)],
-  };
-}
+async function handleKlik21Detail(targetUrl) {
+  const res = await fetchSmart(targetUrl, {
+    referer: `${new URL(targetUrl).origin}/`,
+    timeoutMs: 10000,
+  });
+  const html = await res.text();
+  const finalUrl = res.url || targetUrl;
+  if (isBlockedOr404(res, html)) throw new Error(`Klik21 detail HTTP ${res.status}`);
 
-async function handleGlobalDetail(targetUrl) {
-  const m = targetUrl.match(/^cinefilm:\/\/global\/(movie|series)\/([^/]+)(?:\/(\d+)\/(\d+))?/i);
-  if (!m) throw new Error('Invalid global target URL');
+  const h1Match = html.match(/<h1[^>]*class=["'][^"']*entry-title[^"']*["'][^>]*>([\s\S]*?)<\/h1>/i);
+  const title = h1Match
+    ? stripTags(h1Match[1])
+    : stripTags(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || finalUrl);
 
-  const type = m[1] === 'series' ? 'series' : 'movie';
-  const imdbId = m[2];
-  const reqSeason = Number(m[3] || 1);
-  const reqEpisode = Number(m[4] || 1);
-  const isSeries = type === 'series';
+  const postImg = html.match(/<img\b[^>]*wp-post-image[^>]*>/i)?.[0] || '';
+  const ogImg = getAttr(html.match(/<meta\b[^>]*property=["']og:image["'][^>]*>/i)?.[0] || '', 'content');
+  const poster = (extractKlik21BestImage(postImg, finalUrl) || resolveAbs(finalUrl, ogImg)).replace(
+    /-\d+x\d+(?=\.[a-z0-9]+(\?|$))/i,
+    ''
+  );
 
-  const data = await fetchJsonFast(`${CINEMETA_META}/meta/${type}/${encodeURIComponent(imdbId)}.json`);
-  const meta = data.meta || {};
+  const synBlock = html.match(
+    /<div[^>]*class=["'][^"']*entry-content-single[^"']*["'][^>]*>[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/i
+  );
+  const metaDesc = getAttr(html.match(/<meta\b[^>]*name=["']description["'][^>]*>/i)?.[0] || '', 'content');
+  const synopsis = (synBlock ? stripTags(synBlock[1]) : '') || metaDesc || '';
+
+  const rMatch = html.match(/<div[^>]*class=["'][^"']*gmr-rating-item[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
+  const rating = rMatch ? stripTags(rMatch[1]).match(/\d+(?:\.\d+)?/)?.[0] || '' : '';
+
+  const tags = [];
+  const tagBlock = html.match(/<div[^>]*class=["'][^"']*gmr-movie-on[^"']*["'][^>]*>([\s\S]*?)<\/div>/i)?.[1] || '';
+  for (const a of tagBlock.match(/<a\b[^>]*>[\s\S]*?<\/a>/gi) || []) {
+    const txt = stripTags(a);
+    if (txt && !tags.includes(txt)) tags.push(txt);
+  }
 
   const episodes = [];
-  if (isSeries && Array.isArray(meta.videos)) {
-    for (const v of meta.videos) {
-      const s = Number(v.season ?? 1);
-      const e = Number(v.episode ?? v.number ?? 1);
-      if (s <= 0) continue;
+  const seenEp = new Set();
+  const seasonChunks = html.split(/<div[^>]*class=["'][^"']*gmr-season-block[^"']*["'][^>]*>/i).slice(1);
+  for (let idx = 0; idx < seasonChunks.length; idx++) {
+    const chunk = seasonChunks[idx];
+    const sTitle = chunk.match(/class=["'][^"']*season-title[^"']*["'][^>]*>([\s\S]*?)<\//i)?.[1] || '';
+    const seasonNum = Number((stripTags(sTitle).match(/\d+/) || [idx + 1])[0]) || idx + 1;
+    const epArea =
+      chunk.match(/<div[^>]*class=["'][^"']*gmr-season-episodes[^"']*["'][^>]*>([\s\S]*?)<\/div>/i)?.[1] || chunk;
+
+    for (const a of epArea.match(/<a\b[^>]*>[\s\S]*?<\/a>/gi) || []) {
+      const txt = stripTags(a);
+      if (/batch/i.test(txt)) continue;
+      const href = resolveAbs(finalUrl, getAttr(a, 'href'));
+      if (!href || seenEp.has(href)) continue;
+      seenEp.add(href);
+      const rawTitle = getAttr(a, 'title') || txt;
+      const epNum =
+        Number((rawTitle.match(/(?:Episode|Eps?)\s*(\d+)/i) || txt.match(/\b(\d+)\b/) || [0, episodes.length + 1])[1]) ||
+        episodes.length + 1;
       episodes.push({
-        label: `S${s} E${e}`,
-        title: v.name || v.title || `Episode ${e}`,
-        url: `cinefilm://global/series/${imdbId}/${s}/${e}`,
-        season: s,
-        episode: e,
+        label: `S${seasonNum} E${epNum}`,
+        title: `Episode ${epNum}`,
+        url: href,
+        season: seasonNum,
+        episode: epNum,
       });
     }
   }
 
-  const activeSeason = isSeries ? (m[3] ? reqSeason : episodes[0]?.season || 1) : 1;
-  const activeEpisode = isSeries ? (m[4] ? reqEpisode : episodes[0]?.episode || 1) : 1;
-  const servers = buildGlobalServers(imdbId, isSeries, activeSeason, activeEpisode);
-
-  const tags = [
-    ...(meta.genres || meta.genre || []),
-    ...(meta.country ? [meta.country] : []),
-    ...(meta.director || []).slice(0, 2),
-    ...(meta.cast || []).slice(0, 4),
-  ];
-
-  let related = [];
-  const primaryGenre = (meta.genres || meta.genre || [])[0];
-  if (primaryGenre) {
+  let servers = await extractKlik21ServersFromHtml(html, finalUrl);
+  let serverSourceUrl = finalUrl;
+  if (servers.length === 0 && episodes.length > 0) {
     try {
-      const relRes = await fetchJsonFast(
-        `${CINEMETA_CATALOG}/top/catalog/${type}/top/genre=${encodeURIComponent(primaryGenre)}.json`
-      );
-      related = (relRes.metas || [])
-        .map((x) => mapCinemetaItem(x, type))
-        .filter((x) => x && x.id !== imdbId)
-        .slice(0, 10);
+      const ep1Res = await fetchSmart(episodes[0].url, { referer: finalUrl, timeoutMs: 8000 });
+      const ep1Html = await ep1Res.text();
+      serverSourceUrl = ep1Res.url || episodes[0].url;
+      servers = await extractKlik21ServersFromHtml(ep1Html, serverSourceUrl);
     } catch {}
   }
 
+  const related = parseKlik21Articles(html, finalUrl, 'Terkait')
+    .filter((i) => i.targetUrl !== finalUrl)
+    .slice(0, 12);
+
   return {
     url: targetUrl,
-    finalUrl: `https://www.imdb.com/title/${imdbId}/`,
-    title: meta.name || imdbId,
-    poster: meta.poster || `https://images.metahub.space/poster/medium/${imdbId}/img`,
-    rating: meta.imdbRating ? String(meta.imdbRating) : '',
-    synopsis: meta.description || 'Tidak ada sinopsis tersedia.',
+    finalUrl: serverSourceUrl,
+    title,
+    poster,
+    rating,
+    synopsis,
     meta: tags.slice(0, 12),
     iframeSrc: servers[0]?.resolvedUrl || '',
     servers,
-    episodes: episodes.slice(0, 200),
+    episodes: episodes.slice(0, 150),
     related,
   };
 }
 
-// ===================== LK21.DE LIVE PARSER =====================
-async function getSearchMeta(mainOrigin) {
-  if (cachedSearchMeta.expiresAt > Date.now()) return cachedSearchMeta;
-  try {
-    const res = await fetchSmart(`${mainOrigin}/search`, { timeoutMs: 4500, attempts: 1 });
-    if (res.ok) {
-      const html = await res.text();
-      const bodyTag = html.match(/<body\b[^>]*>/i)?.[0] || '';
-      const searchApiUrl = getAttr(bodyTag, 'data-search_url') || cachedSearchMeta.searchApiUrl;
-      const thumbnailBaseUrl = getAttr(bodyTag, 'data-thumbnail_url') || cachedSearchMeta.thumbnailBaseUrl;
-      cachedSearchMeta = { searchApiUrl, thumbnailBaseUrl, expiresAt: Date.now() + 900000 };
-    }
-  } catch {}
-  return cachedSearchMeta;
+// ===================== LK21.DE ENGINE =====================
+async function resolveLk21MovieOrigin() {
+  if (lk21MovieCache.checkedAt && Date.now() - lk21MovieCache.checkedAt < 5 * 60 * 1000) {
+    return lk21MovieCache;
+  }
+  const candidates = [
+    ...(runtimeConfig.customMovieOrigin ? [runtimeConfig.customMovieOrigin] : []),
+    ...DEFAULT_CONFIG.movieMirrors,
+  ];
+  const hit = await raceWorkingMirror(candidates, 3500);
+  lk21MovieCache = {
+    origin: hit ? hit.origin : '',
+    ok: Boolean(hit),
+    checkedAt: Date.now(),
+    initialHtml: hit ? hit.html : '',
+  };
+  return lk21MovieCache;
 }
 
-function parseArticleCard(artHtml, baseUrl, defaultGenre) {
+async function resolveLk21SeriesOrigin() {
+  if (lk21SeriesCache.checkedAt && Date.now() - lk21SeriesCache.checkedAt < 5 * 60 * 1000) {
+    return lk21SeriesCache;
+  }
+  const candidates = [
+    ...(runtimeConfig.customSeriesOrigin ? [runtimeConfig.customSeriesOrigin] : []),
+    ...DEFAULT_CONFIG.seriesMirrors,
+  ];
+  const hit = await raceWorkingMirror(candidates, 3500);
+  lk21SeriesCache = { origin: hit ? hit.origin : '', ok: Boolean(hit), checkedAt: Date.now() };
+  return lk21SeriesCache;
+}
+
+function parseLk21ArticleCard(artHtml, baseUrl, defaultGenre) {
   const linkTag = artHtml.match(/<a\b[^>]*href\s*=\s*["'][^"']+["'][^>]*>/i)?.[0] || '';
   const rawHref = getAttr(linkTag, 'href');
   const targetUrl = resolveAbs(baseUrl, rawHref);
   if (!targetUrl) return null;
-
   try {
     const u = new URL(targetUrl);
     if (
@@ -588,25 +693,20 @@ function parseArticleCard(artHtml, baseUrl, defaultGenre) {
   const title = (h3Match ? stripTags(h3Match[1]) : '') || titleAttr;
   if (!title) return null;
 
-  const yearMatch = artHtml.match(/<span[^>]*class=["'][^"']*\byear\b[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
-  const year = yearMatch ? stripTags(yearMatch[1]) : '';
-
+  const year = (artHtml.match(/<span[^>]*class=["'][^"']*\byear\b[^"']*["'][^>]*>([\s\S]*?)<\/span>/i)?.[1] &&
+    stripTags(artHtml.match(/<span[^>]*class=["'][^"']*\byear\b[^"']*["'][^>]*>([\s\S]*?)<\/span>/i)[1])) || '';
   const ratingValMatch =
     artHtml.match(/itemprop=["']ratingValue["'][^>]*>([\s\S]*?)<\/span>/i) ||
     artHtml.match(/<span[^>]*class=["'][^"']*\brating\b[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
   const ratingNum = ratingValMatch ? stripTags(ratingValMatch[1]).match(/\d+(?:\.\d+)?/) : null;
-
   const epMatch = artHtml.match(/<span[^>]*class=["'][^"']*\bepisode\b[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
   const epText = epMatch ? stripTags(epMatch[1]).replace(/\s+/g, '') : '';
-
   const labelMatch = artHtml.match(
     /<span[^>]*class=["'][^"']*\b(?:label|quality)\b[^"']*["'][^>]*>([\s\S]*?)<\/span>/i
   );
   const labelText = labelMatch ? stripTags(labelMatch[1]) : '';
-
   const durMatch = artHtml.match(/<span[^>]*class=["'][^"']*\bduration\b[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
   const duration = durMatch ? stripTags(durMatch[1]) : '';
-
   const genreTag = artHtml.match(/<meta\b[^>]*itemprop=["']genre["'][^>]*>/i)?.[0] || '';
   const genre = getAttr(genreTag, 'content') || defaultGenre;
   const quality = labelText || epText || 'HD';
@@ -627,12 +727,11 @@ function parseArticleCard(artHtml, baseUrl, defaultGenre) {
   };
 }
 
-function extractArticles(html, baseUrl, defaultGenre) {
+function extractLk21Articles(html, baseUrl, defaultGenre) {
   const items = [];
   const seen = new Set();
-  const blocks = html.match(/<article\b[\s\S]*?<\/article>/gi) || [];
-  for (const block of blocks) {
-    const item = parseArticleCard(block, baseUrl, defaultGenre);
+  for (const block of html.match(/<article\b[\s\S]*?<\/article>/gi) || []) {
+    const item = parseLk21ArticleCard(block, baseUrl, defaultGenre);
     if (item && !seen.has(item.targetUrl)) {
       seen.add(item.targetUrl);
       items.push(item);
@@ -641,373 +740,105 @@ function extractArticles(html, baseUrl, defaultGenre) {
   return items;
 }
 
-function detectHtmlRedirect(html, currentUrl) {
-  const metaTag = html.match(/<meta\b[^>]*http-equiv=["']refresh["'][^>]*>/i)?.[0] || '';
-  const metaContent = getAttr(metaTag, 'content');
-  const metaMatch = metaContent.match(/url\s*=\s*['"]?([^'";\s]+)/i);
-  if (metaMatch?.[1]) {
-    const next = resolveAbs(currentUrl, metaMatch[1]);
-    if (next && next !== currentUrl) return next;
-  }
-
-  const titleText = stripTags(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '').toLowerCase();
-  const h1Text = stripTags(html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1] || '').toLowerCase();
-  const openNowTag = html.match(/<a\b[^>]*id=["']openNow["'][^>]*>/i)?.[0] || '';
-
-  if (titleText.includes('mengalihkan') || h1Text.includes('dialihkan') || openNowTag) {
-    if (openNowTag) {
-      const next = resolveAbs(currentUrl, getAttr(openNowTag, 'href'));
-      if (next && next !== currentUrl) return next;
-    }
-    const bodyTag = html.match(/<body\b[^>]*>/i)?.[0] || '';
-    const pagePath = getAttr(bodyTag, 'data-page').replace(/^\/+/, '');
-    const domainsMatch = html.match(/domains\s*=\s*\[\s*['"]([^'"]+)['"]/i);
-    if (domainsMatch?.[1] && pagePath) return `https://${domainsMatch[1]}/${pagePath}`;
-
-    const locMatch = html.match(/(?:window\.)?location(?:\.href)?\s*=\s*['"](https?:\/\/[^'"]+)['"]/i);
-    if (locMatch?.[1]) return locMatch[1];
-  }
-  return null;
-}
-
-async function fetchFollowingRedirects(startUrl) {
-  let currentUrl = startUrl;
-  const visited = new Set();
-  for (let hop = 0; hop < 5; hop++) {
-    if (visited.has(currentUrl)) break;
-    visited.add(currentUrl);
-    const res = await fetchSmart(currentUrl, {
-      referer: `${new URL(currentUrl).origin}/`,
-      timeoutMs: 9000,
-    });
-    const html = await res.text();
-    const finalUrl = res.url || currentUrl;
-    if (isBlockedOr404(res, html)) {
-      throw new Error(`LK21 mirror tidak tersedia (${res.status})`);
-    }
-    const next = detectHtmlRedirect(html, finalUrl);
-    if (next && !visited.has(next)) {
-      currentUrl = next;
-      continue;
-    }
-    return { html, finalUrl };
-  }
-  throw new Error('Redirect loop exceeded max hops');
-}
-
-async function unwrapVideonode(embedUrl) {
-  try {
-    const parsed = new URL(embedUrl);
-    if (!parsed.hostname.includes('videonode')) return embedUrl;
-    const parts = parsed.pathname.split('/').filter(Boolean);
-    const idx = parts.findIndex((p) => p.startsWith('iframe'));
-    if (idx === -1 || parts.length < idx + 3) return embedUrl;
-    const res = await fetchSmart(`${parsed.origin}/api.php`, {
-      method: 'POST',
-      referer: embedUrl,
-      mode: 'cors',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: `host=${encodeURIComponent(parts[idx + 1])}&id=${encodeURIComponent(parts[idx + 2])}`,
-      timeoutMs: 5000,
-      attempts: 1,
-    });
-    if (!res.ok) return embedUrl;
-    const json = await res.json();
-    return json.embedUrl || embedUrl;
-  } catch {
-    return embedUrl;
-  }
-}
-
-async function validateServer(srv) {
-  try {
-    const unwrappedUrl = await unwrapVideonode(srv.url);
-    const parsed = new URL(unwrappedUrl);
-    const host = parsed.hostname.toLowerCase();
-
-    if (host.includes('playcdn')) {
-      const slug = parsed.pathname.split('/').filter(Boolean).pop() || '';
-      if (!slug) {
-        return { ...srv, resolvedUrl: unwrappedUrl, mode: 'hls', valid: false, reason: 'Missing slug' };
-      }
-      const vr = await fetchSmart(`${parsed.origin}/verify/${encodeURIComponent(slug)}`, {
-        referer: unwrappedUrl,
-        mode: 'cors',
-        timeoutMs: 4500,
-        attempts: 1,
-      });
-      if (!vr.ok) {
-        return { ...srv, resolvedUrl: unwrappedUrl, mode: 'hls', valid: false, reason: `HTTP ${vr.status}` };
-      }
-      const vj = await vr.json();
-      const ok = vj.status === 'success' && Boolean(vj.fileUrl);
-      return {
-        ...srv,
-        resolvedUrl: unwrappedUrl,
-        streamUrl: vj.fileUrl || '',
-        referer: `${parsed.origin}/`,
-        mode: 'hls',
-        valid: ok,
-        reason: ok ? undefined : 'Empty stream',
-      };
-    }
-
-    if (host.includes('mfw09')) {
-      return {
-        ...srv,
-        resolvedUrl: unwrappedUrl,
-        mode: 'external',
-        valid: true,
-        reason: 'External player recommended',
-      };
-    }
-
-    return {
-      ...srv,
-      resolvedUrl: unwrappedUrl,
-      mode: host.includes('abyss') ? 'direct-iframe' : 'embed',
-      valid: true,
-    };
-  } catch (err) {
-    return {
-      ...srv,
-      resolvedUrl: srv.url,
-      mode: 'embed',
-      valid: true,
-      reason: err.message || 'Unverified server',
-    };
-  }
-}
-
-function extractServersAndIframe(html, baseUrl) {
-  const list = [];
-  const seen = new Set();
-  const anchorTags = html.match(/<a\b[^>]*>[\s\S]*?<\/a>/gi) || [];
-  for (const tag of anchorTags) {
-    if (!/\b(?:data-url|data-iframe|data-player|target=["']iframe["'])/i.test(tag)) continue;
-    const raw =
-      getAttr(tag, 'data-url') ||
-      getAttr(tag, 'data-iframe') ||
-      getAttr(tag, 'data-player') ||
-      getAttr(tag, 'href');
-    const url = resolveAbs(baseUrl, raw);
-    if (!url || seen.has(url)) continue;
-    seen.add(url);
-    list.push({ label: stripTags(tag) || `Server ${list.length + 1}`, url });
-  }
-
-  let iframeSrc = '';
-  const iframeTags = html.match(/<iframe\b[^>]*>/gi) || [];
-  for (const tag of iframeTags) {
-    if (iframeSrc) break;
-    const url = resolveAbs(baseUrl, getAttr(tag, 'src') || getAttr(tag, 'data-src'));
-    if (url && !/youtube\.com|youtu\.be|disqus|facebook|twitter|doubleclick/i.test(url)) {
-      iframeSrc = url;
-    }
-  }
-  if (!iframeSrc && list.length > 0) iframeSrc = list[0].url;
-  return { list, iframeSrc };
-}
-
-async function handleHome() {
-  if (runtimeConfig.customBridgeUrl) {
-    const r = await fetch(`${runtimeConfig.customBridgeUrl.replace(/\/+$/, '')}/api/home`, {
-      signal: AbortSignal.timeout(10000),
-    });
-    if (r.ok) return r.json();
-  }
-
-  const cacheKey = `home:${runtimeConfig.sourceMode}`;
-  const cached = getCache(cacheKey);
-  if (cached) return cached;
-
-  if (runtimeConfig.sourceMode === 'global') {
-    const payload = await handleGlobalHome();
-    setCache(cacheKey, payload, 10 * 60 * 1000);
-    return payload;
-  }
-
-  const probe = await resolveMovieOrigin();
-  if (!probe.ok) {
-    if (runtimeConfig.sourceMode === 'auto') {
-      const payload = await handleGlobalHome();
-      setCache(cacheKey, payload, 10 * 60 * 1000);
-      return payload;
-    }
-    throw new Error('LK21.de tidak merespons atau dibatasi di jaringan saat ini.');
-  }
-
+async function handleLk21Home() {
+  const probe = await resolveLk21MovieOrigin();
+  if (!probe.ok) throw new Error('LK21.de tidak merespons di jaringan ini.');
   const finalOrigin = probe.origin;
   let html = probe.initialHtml;
   if (!html) {
-    const res = await fetchSmart(finalOrigin, { referer: `${finalOrigin}/`, timeoutMs: 9000 });
+    const res = await fetchSmart(finalOrigin, { referer: `${finalOrigin}/`, timeoutMs: 8500 });
     html = await res.text();
-    if (isBlockedOr404(res, html)) {
-      if (runtimeConfig.sourceMode === 'auto') {
-        const payload = await handleGlobalHome();
-        setCache(cacheKey, payload, 10 * 60 * 1000);
-        return payload;
-      }
-      throw new Error(`LK21 tidak dapat diakses (${res.status})`);
-    }
+    if (isBlockedOr404(res, html)) throw new Error(`LK21 HTTP ${res.status}`);
   }
 
   const categories = [];
   const seenTitles = new Set();
   const widgetChunks = html.split(/<div\b[^>]*class=["'][^"']*\bwidget\b[^"']*["'][^>]*>/i).slice(1);
-
   for (const chunk of widgetChunks) {
     const headMatch = chunk.match(/<h[23][^>]*>([\s\S]*?)<\/h[23]>/i);
     const title = headMatch ? stripTags(headMatch[1]) : '';
     if (!title || seenTitles.has(title)) continue;
-    const items = extractArticles(chunk, finalOrigin, title);
+    const items = extractLk21Articles(chunk, finalOrigin, title);
     if (items.length > 0) {
       seenTitles.add(title);
       categories.push({ title, items });
     }
   }
-
   const firstSection = html.match(/<section\b[\s\S]*?<\/section>/i)?.[0] || '';
-  const spotlight = extractArticles(firstSection, finalOrigin, 'Pilihan Unggulan');
-  if (spotlight.length > 1) {
-    categories.unshift({ title: 'Pilihan Unggulan', items: spotlight });
-  }
-
+  const spotlight = extractLk21Articles(firstSection, finalOrigin, 'Pilihan Unggulan');
+  if (spotlight.length > 1) categories.unshift({ title: 'Pilihan Unggulan', items: spotlight });
   if (categories.length === 0) {
-    const allItems = extractArticles(html, finalOrigin, 'Terbaru');
-    if (allItems.length > 0) categories.push({ title: 'Film Terbaru', items: allItems });
+    const all = extractLk21Articles(html, finalOrigin, 'Terbaru');
+    if (all.length > 0) categories.push({ title: 'Film Terbaru', items: all });
   }
-
-  if (categories.length === 0 && runtimeConfig.sourceMode === 'auto') {
-    const payload = await handleGlobalHome();
-    setCache(cacheKey, payload, 10 * 60 * 1000);
-    return payload;
-  }
+  if (categories.length === 0) throw new Error('LK21 kosong');
 
   const heroPool = categories
     .flatMap((c) => c.items)
     .filter((i, idx, arr) => arr.findIndex((x) => x.targetUrl === i.targetUrl) === idx)
     .slice(0, 10);
 
-  const payload = {
-    targetUrl: finalOrigin,
+  return {
+    targetUrl: `${finalOrigin} (LK21.de Live)`,
     scrapedAt: new Date().toISOString(),
     heroFeatured: spotlight[0] || heroPool[0] || null,
     heroPool,
     categories,
   };
-  setCache(cacheKey, payload, 10 * 60 * 1000);
-  return payload;
 }
 
-async function handleCatalog(rawPath, page = 1) {
-  if (runtimeConfig.customBridgeUrl) {
-    const r = await fetch(
-      `${runtimeConfig.customBridgeUrl.replace(/\/+$/, '')}/api/catalog?path=${encodeURIComponent(rawPath)}&page=${page}`,
-      { signal: AbortSignal.timeout(10000) }
-    );
-    if (r.ok) return r.json();
-  }
-
-  const cacheKey = `catalog:${runtimeConfig.sourceMode}:${rawPath}:${page}`;
-  const cached = getCache(cacheKey);
-  if (cached) return cached;
-
-  if (runtimeConfig.sourceMode === 'global') {
-    const payload = await handleGlobalCatalog(rawPath, page);
-    setCache(cacheKey, payload, 10 * 60 * 1000);
-    return payload;
-  }
-
+async function handleLk21Catalog(rawPath, page = 1) {
   let cleanPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
   if (/^\/(?:genre\/)?anime$/i.test(cleanPath)) cleanPath = '/genre/animation';
   if (/^\/country\/korea$/i.test(cleanPath)) cleanPath = '/country/south-korea';
-  if (/^\/terpopuler$/i.test(cleanPath)) cleanPath = '/populer';
-  if (/^\/rating-tertinggi$/i.test(cleanPath)) cleanPath = '/rating';
-
   const isSeriesRoute = /^\/(nontondrama|series)/i.test(cleanPath);
-  const probe = isSeriesRoute ? await resolveSeriesOrigin() : await resolveMovieOrigin();
-
-  if (!probe.ok) {
-    if (runtimeConfig.sourceMode === 'auto') {
-      const payload = await handleGlobalCatalog(rawPath, page);
-      setCache(cacheKey, payload, 10 * 60 * 1000);
-      return payload;
-    }
-    throw new Error('Mirror LK21 tidak merespons di jaringan ini.');
-  }
+  const probe = isSeriesRoute ? await resolveLk21SeriesOrigin() : await resolveLk21MovieOrigin();
+  if (!probe.ok) throw new Error('Mirror LK21 tidak merespons.');
 
   const origin = probe.origin;
   const effectivePath = isSeriesRoute ? '/latest' : cleanPath;
   const pagedPath = page > 1 ? `${effectivePath.replace(/\/+$/, '')}/page/${page}` : effectivePath;
   const targetUrl = `${origin}${pagedPath}`;
+  const res = await fetchSmart(targetUrl, { referer: `${origin}/`, timeoutMs: 8500 });
+  const html = await res.text();
+  if (isBlockedOr404(res, html)) throw new Error(`LK21 catalog HTTP ${res.status}`);
 
-  try {
-    const res = await fetchSmart(targetUrl, { referer: `${origin}/`, timeoutMs: 9000 });
-    const html = await res.text();
-    if (isBlockedOr404(res, html)) throw new Error(`HTTP ${res.status}`);
-
-    const defaultGenre = isSeriesRoute
-      ? 'Series'
-      : cleanPath.replace(/^\/+|\/+$/g, '').split('/').pop() || 'Film';
-    const items = extractArticles(html, res.url || targetUrl, defaultGenre);
-    const pagBlock = html.match(/<ul\b[^>]*class=["'][^"']*pagination[^"']*["'][^>]*>[\s\S]*?<\/ul>/i)?.[0] || '';
-    const hasNextPage =
-      /rel=["']next["']/i.test(html) ||
-      new RegExp(`>(?:\\s*(?:Next|»|${page + 1})\\s*)<`, 'i').test(pagBlock);
-
-    const payload = { path: cleanPath, page, hasNextPage, items };
-    setCache(cacheKey, payload, 10 * 60 * 1000);
-    return payload;
-  } catch (err) {
-    if (runtimeConfig.sourceMode === 'auto') {
-      const payload = await handleGlobalCatalog(rawPath, page);
-      setCache(cacheKey, payload, 10 * 60 * 1000);
-      return payload;
-    }
-    throw err;
-  }
+  const defaultGenre = isSeriesRoute ? 'Series' : cleanPath.replace(/^\/+|\/+$/g, '').split('/').pop() || 'Film';
+  const items = extractLk21Articles(html, res.url || targetUrl, defaultGenre);
+  const pagBlock = html.match(/<ul\b[^>]*class=["'][^"']*pagination[^"']*["'][^>]*>[\s\S]*?<\/ul>/i)?.[0] || '';
+  const hasNextPage =
+    /rel=["']next["']/i.test(html) ||
+    new RegExp(`>(?:\\s*(?:Next|»|${page + 1})\\s*)<`, 'i').test(pagBlock);
+  return { path: cleanPath, page, hasNextPage, items };
 }
 
-async function handleSearch(query, page = 1) {
-  if (runtimeConfig.customBridgeUrl) {
-    const r = await fetch(
-      `${runtimeConfig.customBridgeUrl.replace(/\/+$/, '')}/api/search?q=${encodeURIComponent(query)}&page=${page}`,
-      { signal: AbortSignal.timeout(10000) }
-    );
-    if (r.ok) return r.json();
-  }
-
-  const cacheKey = `search:${runtimeConfig.sourceMode}:${query.toLowerCase()}:${page}`;
-  const cached = getCache(cacheKey);
-  if (cached) return cached;
-
-  if (runtimeConfig.sourceMode === 'global') {
-    const payload = await handleGlobalSearch(query);
-    setCache(cacheKey, payload, 5 * 60 * 1000);
-    return payload;
-  }
-
-  const movieProbe = await resolveMovieOrigin();
-  if (!movieProbe.ok) {
-    if (runtimeConfig.sourceMode === 'auto') {
-      const payload = await handleGlobalSearch(query);
-      setCache(cacheKey, payload, 5 * 60 * 1000);
-      return payload;
-    }
-    throw new Error('Pencarian LK21 tidak tersedia di jaringan ini.');
-  }
-
-  const seriesProbe = await resolveSeriesOrigin();
+async function handleLk21Search(query, page = 1) {
+  const movieProbe = await resolveLk21MovieOrigin();
+  if (!movieProbe.ok) throw new Error('LK21 search tidak tersedia.');
+  const seriesProbe = await resolveLk21SeriesOrigin();
   const movieOrigin = movieProbe.origin;
   const seriesOrigin = seriesProbe.origin || 'https://tv1.nontondrama.vip';
-  const meta = await getSearchMeta(movieOrigin);
-  const apiUrl = `${meta.searchApiUrl.replace(/\/+$/, '')}/search.php?s=${encodeURIComponent(query)}&page=${page}`;
+
+  if (cachedSearchMeta.expiresAt <= Date.now()) {
+    try {
+      const sRes = await fetchSmart(`${movieOrigin}/search`, { timeoutMs: 4000 });
+      if (sRes.ok) {
+        const sHtml = await sRes.text();
+        const bodyTag = sHtml.match(/<body\b[^>]*>/i)?.[0] || '';
+        cachedSearchMeta = {
+          searchApiUrl: getAttr(bodyTag, 'data-search_url') || cachedSearchMeta.searchApiUrl,
+          thumbnailBaseUrl: getAttr(bodyTag, 'data-thumbnail_url') || cachedSearchMeta.thumbnailBaseUrl,
+          expiresAt: Date.now() + 900000,
+        };
+      }
+    } catch {}
+  }
+
   const results = [];
   let totalPages = 1;
-
   try {
-    const res = await fetchSmart(apiUrl, { referer: `${movieOrigin}/`, mode: 'cors', timeoutMs: 6500 });
+    const apiUrl = `${cachedSearchMeta.searchApiUrl.replace(/\/+$/, '')}/search.php?s=${encodeURIComponent(query)}&page=${page}`;
+    const res = await fetchSmart(apiUrl, { referer: `${movieOrigin}/`, mode: 'cors', timeoutMs: 6000 });
     if (res.ok) {
       const json = await res.json();
       totalPages = Number(json.totalPages || json.total_pages || 1) || 1;
@@ -1016,15 +847,11 @@ async function handleSearch(query, page = 1) {
         const isSeries = row.type === 'series' || Boolean(row.episode) || Boolean(row.season);
         const domain = isSeries ? seriesOrigin : movieOrigin;
         const targetUrl = `${domain}/${String(row.slug).replace(/^\/+/, '')}`;
-        const poster = row.poster ? resolveAbs(meta.thumbnailBaseUrl, row.poster) : '';
+        const poster = row.poster ? resolveAbs(cachedSearchMeta.thumbnailBaseUrl, row.poster) : '';
         if (!poster) continue;
-
         results.push({
           id: hashId(targetUrl),
-          title: String(row.title)
-            .replace(/\s*-\s*Series$/i, '')
-            .replace(/\s*\(\d{4}\)\s*$/, '')
-            .trim(),
+          title: String(row.title).replace(/\s*-\s*Series$/i, '').replace(/\s*\(\d{4}\)\s*$/, '').trim(),
           poster,
           rating: row.rating ? String(row.rating) : '',
           quality: row.quality ? String(row.quality) : row.episode ? `EPS${row.episode}` : 'HD',
@@ -1045,75 +872,96 @@ async function handleSearch(query, page = 1) {
     }).catch(() => null);
     if (mRes && mRes.ok) {
       const html = await mRes.text();
-      if (!isBlockedOr404(mRes, html)) {
-        results.push(...extractArticles(html, movieOrigin, 'Film'));
-      }
+      if (!isBlockedOr404(mRes, html)) results.push(...extractLk21Articles(html, movieOrigin, 'Film'));
     }
   }
-
-  if (results.length === 0 && runtimeConfig.sourceMode === 'auto') {
-    const payload = await handleGlobalSearch(query);
-    setCache(cacheKey, payload, 5 * 60 * 1000);
-    return payload;
-  }
-
-  const payload = { query, page, totalPages, hasNextPage: page < totalPages, results };
-  setCache(cacheKey, payload, 5 * 60 * 1000);
-  return payload;
+  return { query, page, totalPages, hasNextPage: page < totalPages, results };
 }
 
-async function handleDetail(targetUrl) {
-  if (targetUrl.startsWith('cinefilm://global/')) {
-    const cacheKey = `detail:${targetUrl}`;
-    const cached = getCache(cacheKey);
-    if (cached) return cached;
-    const payload = await handleGlobalDetail(targetUrl);
-    setCache(cacheKey, payload, 10 * 60 * 1000);
-    return payload;
+async function unwrapVideonode(embedUrl) {
+  try {
+    const parsed = new URL(embedUrl);
+    if (!parsed.hostname.includes('videonode')) return embedUrl;
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    const idx = parts.findIndex((p) => p.startsWith('iframe'));
+    if (idx === -1 || parts.length < idx + 3) return embedUrl;
+    const res = await fetchSmart(`${parsed.origin}/api.php`, {
+      method: 'POST',
+      referer: embedUrl,
+      mode: 'cors',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: `host=${encodeURIComponent(parts[idx + 1])}&id=${encodeURIComponent(parts[idx + 2])}`,
+      timeoutMs: 4500,
+    });
+    if (!res.ok) return embedUrl;
+    const json = await res.json();
+    return json.embedUrl || embedUrl;
+  } catch {
+    return embedUrl;
   }
+}
 
-  if (runtimeConfig.customBridgeUrl) {
-    const r = await fetch(
-      `${runtimeConfig.customBridgeUrl.replace(/\/+$/, '')}/api/detail?url=${encodeURIComponent(targetUrl)}`,
-      { signal: AbortSignal.timeout(12000) }
-    );
-    if (r.ok) return r.json();
+async function validateLk21Server(srv) {
+  try {
+    const unwrappedUrl = await unwrapVideonode(srv.url);
+    const parsed = new URL(unwrappedUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host.includes('playcdn')) {
+      const slug = parsed.pathname.split('/').filter(Boolean).pop() || '';
+      if (slug) {
+        const vr = await fetchSmart(`${parsed.origin}/verify/${encodeURIComponent(slug)}`, {
+          referer: unwrappedUrl,
+          mode: 'cors',
+          timeoutMs: 4000,
+        });
+        if (vr.ok) {
+          const vj = await vr.json();
+          if (vj.status === 'success' && vj.fileUrl) {
+            return {
+              ...srv,
+              resolvedUrl: unwrappedUrl,
+              streamUrl: vj.fileUrl,
+              referer: `${parsed.origin}/`,
+              mode: 'hls',
+              valid: true,
+            };
+          }
+        }
+      }
+    }
+    return {
+      ...srv,
+      resolvedUrl: unwrappedUrl,
+      mode: host.includes('mfw09') ? 'external' : 'direct-iframe',
+      valid: true,
+    };
+  } catch {
+    return { ...srv, resolvedUrl: srv.url, mode: 'direct-iframe', valid: true };
   }
+}
 
-  const cacheKey = `detail:${targetUrl}`;
-  const cached = getCache(cacheKey);
-  if (cached) return cached;
-
-  const { html, finalUrl } = await fetchFollowingRedirects(targetUrl);
+async function handleLk21Detail(targetUrl) {
+  const res = await fetchSmart(targetUrl, { referer: `${new URL(targetUrl).origin}/`, timeoutMs: 9000 });
+  const html = await res.text();
+  const finalUrl = res.url || targetUrl;
+  if (isBlockedOr404(res, html)) throw new Error(`LK21 detail HTTP ${res.status}`);
 
   const ogTitle = getAttr(html.match(/<meta\b[^>]*property=["']og:title["'][^>]*>/i)?.[0] || '', 'content');
   const h1Text = stripTags(html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1] || '');
-  const titleTag = stripTags(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '');
-  const title = (h1Text || ogTitle || titleTag || finalUrl).replace(/\s*-\s*Layarkaca21.*$/i, '').trim();
-
+  const title = (h1Text || ogTitle || finalUrl).replace(/\s*-\s*Layarkaca21.*$/i, '').trim();
   const ogImg = getAttr(html.match(/<meta\b[^>]*property=["']og:image["'][^>]*>/i)?.[0] || '', 'content');
-  const fallbackImgTag =
-    html.match(/<img\b[^>]*class=["'][^"']*poster[^"']*["'][^>]*>/i)?.[0] ||
-    html.match(/<picture\b[\s\S]*?<img\b[^>]*>/i)?.[0] ||
-    '';
-  const poster = resolveAbs(
-    finalUrl,
-    ogImg || getAttr(fallbackImgTag, 'data-src') || getAttr(fallbackImgTag, 'src')
-  );
-
+  const poster = resolveAbs(finalUrl, ogImg);
   const synMatch = html.match(/<div[^>]*class=["'][^"']*\bsynopsis\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
   const metaDesc = getAttr(html.match(/<meta\b[^>]*name=["']description["'][^>]*>/i)?.[0] || '', 'content');
   const synopsis = (synMatch ? stripTags(synMatch[1]) : '') || metaDesc || '';
+  const ratingMatch = html.match(/itemprop=["']ratingValue["'][^>]*>([\s\S]*?)<\/span>/i);
+  const rating = ratingMatch ? stripTags(ratingMatch[1]).match(/\d+(?:\.\d+)?/)?.[0] || '' : '';
 
   const metaSet = new Set();
-  const tagMatches = html.match(/<a\b[^>]*rel=["']tag["'][^>]*>[\s\S]*?<\/a>/gi) || [];
-  for (const t of tagMatches) {
+  for (const t of html.match(/<a\b[^>]*rel=["']tag["'][^>]*>[\s\S]*?<\/a>/gi) || []) {
     const txt = stripTags(t);
     if (txt && txt.length < 80) metaSet.add(txt);
   }
-
-  const ratingMatch = html.match(/itemprop=["']ratingValue["'][^>]*>([\s\S]*?)<\/span>/i);
-  const rating = ratingMatch ? stripTags(ratingMatch[1]).match(/\d+(?:\.\d+)?/)?.[0] || '' : '';
 
   const episodes = [];
   const seenEp = new Set();
@@ -1140,49 +988,406 @@ async function handleDetail(targetUrl) {
     } catch {}
   }
 
-  let { list: rawServers, iframeSrc } = extractServersAndIframe(html, finalUrl);
-  let serverSourceUrl = finalUrl;
-  if (!iframeSrc && episodes.length > 0) {
-    try {
-      const ep1 = await fetchFollowingRedirects(episodes[0].url);
-      serverSourceUrl = ep1.finalUrl;
-      const epData = extractServersAndIframe(ep1.html, serverSourceUrl);
-      rawServers = epData.list;
-      iframeSrc = epData.iframeSrc;
-    } catch {}
+  const rawServers = [];
+  const seenSrv = new Set();
+  for (const tag of html.match(/<a\b[^>]*>[\s\S]*?<\/a>/gi) || []) {
+    if (!/\b(?:data-url|data-iframe|data-player|target=["']iframe["'])/i.test(tag)) continue;
+    const raw =
+      getAttr(tag, 'data-url') || getAttr(tag, 'data-iframe') || getAttr(tag, 'data-player') || getAttr(tag, 'href');
+    const url = resolveAbs(finalUrl, raw);
+    if (!url || seenSrv.has(url)) continue;
+    seenSrv.add(url);
+    rawServers.push({ label: stripTags(tag) || `Server ${rawServers.length + 1}`, url });
   }
 
-  const checked = await Promise.all(rawServers.map(validateServer));
-  const priority = (s) =>
-    s.mode === 'hls' || /p2p/i.test(s.label) ? 0 : /hydrax|abyss/i.test(s.label + s.resolvedUrl) ? 1 : 2;
-  const validServers = checked.filter((s) => s.valid).sort((a, b) => priority(a) - priority(b));
-  const related = extractArticles(html, finalUrl, 'Terkait')
+  const servers = (await Promise.all(rawServers.slice(0, 6).map(validateLk21Server))).filter((s) => s.valid);
+  const related = extractLk21Articles(html, finalUrl, 'Terkait')
     .filter((i) => i.targetUrl !== finalUrl)
-    .slice(0, 14);
+    .slice(0, 12);
 
-  const payload = {
+  return {
     url: targetUrl,
-    finalUrl: serverSourceUrl,
+    finalUrl,
     title,
     poster,
     rating,
     synopsis,
-    meta: Array.from(metaSet).slice(0, 14),
-    iframeSrc: validServers[0]?.resolvedUrl || iframeSrc,
-    servers: validServers,
+    meta: Array.from(metaSet).slice(0, 12),
+    iframeSrc: servers[0]?.resolvedUrl || '',
+    servers,
     episodes: episodes.slice(0, 150),
     related,
   };
+}
+
+// ===================== GLOBAL CINEMA ENGINE (ZERO-TIMEOUT FALLBACK) =====================
+async function fetchJsonFast(url, timeoutMs = 6000) {
+  const res = await fetch(url, {
+    redirect: 'follow',
+    headers: { 'user-agent': nextUa(), accept: 'application/json' },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+function mapCinemetaItem(m, defaultType) {
+  const imdbId = m.imdb_id || m.id || '';
+  if (!imdbId || !m.name) return null;
+  const isSeries = (m.type || defaultType) === 'series';
+  const yearRaw = m.releaseInfo || (m.released ? String(m.released).slice(0, 4) : '');
+  const year = (String(yearRaw).match(/\d{4}/) || [''])[0];
+  const genres = m.genres || m.genre || [];
+  const poster = m.poster || `https://images.metahub.space/poster/medium/${encodeURIComponent(imdbId)}/img`;
+  return {
+    id: imdbId,
+    title: m.name,
+    poster,
+    rating: m.imdbRating ? String(m.imdbRating) : '',
+    quality: isSeries ? 'SERIES HD' : 'HD 1080p',
+    year,
+    genre: genres[0] || (isSeries ? 'Series' : 'Film'),
+    duration: m.runtime || undefined,
+    targetUrl: `cinefilm://global/${isSeries ? 'series' : 'movie'}/${imdbId}`,
+    isSeries,
+  };
+}
+
+function buildGlobalServers(imdbId, isSeries, season = 1, episode = 1) {
+  const s = isSeries ? `tv/${imdbId}/${season}/${episode}` : `movie/${imdbId}`;
+  return [
+    {
+      label: 'VidSrc NL (Cepat)',
+      url: `https://vidsrc.nl/embed/${s}`,
+      resolvedUrl: `https://vidsrc.nl/embed/${s}`,
+      mode: 'direct-iframe',
+      valid: true,
+    },
+    {
+      label: 'NontonGo (Sub Indo)',
+      url: `https://www.NontonGo.win/embed/${s}`,
+      resolvedUrl: `https://www.NontonGo.win/embed/${s}`,
+      mode: 'direct-iframe',
+      valid: true,
+    },
+    {
+      label: 'Embed.su',
+      url: `https://embed.su/embed/${s}`,
+      resolvedUrl: `https://embed.su/embed/${s}`,
+      mode: 'direct-iframe',
+      valid: true,
+    },
+    {
+      label: 'VidSrc To',
+      url: `https://vidsrc.to/embed/${s}`,
+      resolvedUrl: `https://vidsrc.to/embed/${s}`,
+      mode: 'direct-iframe',
+      valid: true,
+    },
+    {
+      label: '2Embed',
+      url: isSeries
+        ? `https://www.2embed.cc/embedtv/${imdbId}&s=${season}&e=${episode}`
+        : `https://www.2embed.cc/embed/${imdbId}`,
+      resolvedUrl: isSeries
+        ? `https://www.2embed.cc/embedtv/${imdbId}&s=${season}&e=${episode}`
+        : `https://www.2embed.cc/embed/${imdbId}`,
+      mode: 'direct-iframe',
+      valid: true,
+    },
+    {
+      label: 'VidSrc Net',
+      url: `https://vidsrc.net/embed/${s}`,
+      resolvedUrl: `https://vidsrc.net/embed/${s}`,
+      mode: 'direct-iframe',
+      valid: true,
+    },
+  ];
+}
+
+async function handleGlobalHome() {
+  const [topMovies, ratedMovies, topSeries, actionMovies, horrorMovies] = await Promise.all([
+    fetchJsonFast(`${CINEMETA_CATALOG}/top/catalog/movie/top.json`).catch(() => ({ metas: [] })),
+    fetchJsonFast(`${CINEMETA_CATALOG}/imdbRating/catalog/movie/imdbRating.json`).catch(() => ({ metas: [] })),
+    fetchJsonFast(`${CINEMETA_CATALOG}/top/catalog/series/top.json`).catch(() => ({ metas: [] })),
+    fetchJsonFast(`${CINEMETA_CATALOG}/top/catalog/movie/top/genre=Action.json`).catch(() => ({ metas: [] })),
+    fetchJsonFast(`${CINEMETA_CATALOG}/top/catalog/movie/top/genre=Horror.json`).catch(() => ({ metas: [] })),
+  ]);
+  const toList = (res, type, limit = 20) =>
+    (res?.metas || []).slice(0, limit).map((m) => mapCinemetaItem(m, type)).filter(Boolean);
+  const trending = toList(topMovies, 'movie', 24);
+  const categories = [
+    { title: 'Populer Sekarang', items: trending },
+    { title: 'Rating Tertinggi', items: toList(ratedMovies, 'movie', 20) },
+    { title: 'Series & Drama Populer', items: toList(topSeries, 'series', 20) },
+    { title: 'Aksi Pilihan', items: toList(actionMovies, 'movie', 20) },
+    { title: 'Horor & Thriller', items: toList(horrorMovies, 'movie', 20) },
+  ].filter((c) => c.items.length > 0);
+  const heroPool = trending.slice(0, 10);
+  return {
+    targetUrl: 'Global Cinema (Cinemeta Live)',
+    scrapedAt: new Date().toISOString(),
+    heroFeatured: heroPool[0] || null,
+    heroPool,
+    categories,
+  };
+}
+
+const GLOBAL_GENRE_MAP = {
+  action: 'Action',
+  adventure: 'Adventure',
+  animation: 'Animation',
+  comedy: 'Comedy',
+  crime: 'Crime',
+  documentary: 'Documentary',
+  drama: 'Drama',
+  family: 'Family',
+  fantasy: 'Fantasy',
+  horror: 'Horror',
+  mystery: 'Mystery',
+  romance: 'Romance',
+  'sci-fi': 'Sci-Fi',
+  thriller: 'Thriller',
+  war: 'War',
+};
+
+async function handleGlobalCatalog(rawPath, page = 1) {
+  const clean = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+  const isSeries = /^\/(series|nontondrama)/i.test(clean);
+  const type = isSeries ? 'series' : 'movie';
+  let url = `${CINEMETA_CATALOG}/top/catalog/${type}/top.json`;
+  if (/^\/rating/i.test(clean)) url = `${CINEMETA_CATALOG}/imdbRating/catalog/movie/imdbRating.json`;
+  else if (/^\/genre\/([^/]+)/i.test(clean)) {
+    const slug = (clean.match(/^\/genre\/([^/]+)/i)?.[1] || '').toLowerCase();
+    url = `${CINEMETA_CATALOG}/top/catalog/movie/top/genre=${encodeURIComponent(GLOBAL_GENRE_MAP[slug] || 'Action')}.json`;
+  }
+  const data = await fetchJsonFast(url);
+  let all = (data.metas || []).map((m) => mapCinemetaItem(m, type)).filter(Boolean);
+  if (/^\/year\/(\d{4})/i.test(clean)) {
+    const yr = clean.match(/^\/year\/(\d{4})/i)?.[1];
+    const filtered = all.filter((m) => m.year === yr);
+    if (filtered.length > 0) all = filtered;
+  }
+  const pageSize = 24;
+  const start = (page - 1) * pageSize;
+  return { path: clean, page, hasNextPage: start + pageSize < all.length, items: all.slice(start, start + pageSize) };
+}
+
+async function handleGlobalSearch(query) {
+  const q = encodeURIComponent(query.trim());
+  const [mRes, sRes] = await Promise.all([
+    fetchJsonFast(`${CINEMETA_META}/catalog/movie/top/search=${q}.json`).catch(() => ({ metas: [] })),
+    fetchJsonFast(`${CINEMETA_META}/catalog/series/top/search=${q}.json`).catch(() => ({ metas: [] })),
+  ]);
+  const movies = (mRes?.metas || []).map((m) => mapCinemetaItem(m, 'movie')).filter(Boolean);
+  const series = (sRes?.metas || []).map((m) => mapCinemetaItem(m, 'series')).filter(Boolean);
+  return { query, page: 1, totalPages: 1, hasNextPage: false, results: [...movies.slice(0, 18), ...series.slice(0, 12)] };
+}
+
+async function handleGlobalDetail(targetUrl) {
+  const m = targetUrl.match(/^cinefilm:\/\/global\/(movie|series)\/([^/]+)(?:\/(\d+)\/(\d+))?/i);
+  if (!m) throw new Error('Invalid global target URL');
+  const type = m[1] === 'series' ? 'series' : 'movie';
+  const imdbId = m[2];
+  const reqSeason = Number(m[3] || 1);
+  const reqEpisode = Number(m[4] || 1);
+  const isSeries = type === 'series';
+
+  // Never fail or hang detail if Cinemeta metadata is slow — always build playable servers!
+  let meta = {};
+  try {
+    const data = await fetchJsonFast(`${CINEMETA_META}/meta/${type}/${encodeURIComponent(imdbId)}.json`, 4500);
+    meta = data.meta || {};
+  } catch {}
+
+  const episodes = [];
+  if (isSeries && Array.isArray(meta.videos)) {
+    for (const v of meta.videos) {
+      const s = Number(v.season ?? 1);
+      const e = Number(v.episode ?? v.number ?? 1);
+      if (s <= 0) continue;
+      episodes.push({
+        label: `S${s} E${e}`,
+        title: v.name || v.title || `Episode ${e}`,
+        url: `cinefilm://global/series/${imdbId}/${s}/${e}`,
+        season: s,
+        episode: e,
+      });
+    }
+  }
+
+  const activeSeason = isSeries ? (m[3] ? reqSeason : episodes[0]?.season || 1) : 1;
+  const activeEpisode = isSeries ? (m[4] ? reqEpisode : episodes[0]?.episode || 1) : 1;
+  const servers = buildGlobalServers(imdbId, isSeries, activeSeason, activeEpisode);
+  const tags = [
+    ...(meta.genres || meta.genre || []),
+    ...(meta.country ? [meta.country] : []),
+    ...(meta.director || []).slice(0, 2),
+    ...(meta.cast || []).slice(0, 4),
+  ];
+
+  // Fast non-blocking related with strict 2.2s budget
+  let related = [];
+  const primaryGenre = (meta.genres || meta.genre || [])[0];
+  if (primaryGenre) {
+    try {
+      const relRes = await fetchJsonFast(
+        `${CINEMETA_CATALOG}/top/catalog/${type}/top/genre=${encodeURIComponent(primaryGenre)}.json`,
+        2200
+      );
+      related = (relRes.metas || [])
+        .map((x) => mapCinemetaItem(x, type))
+        .filter((x) => x && x.id !== imdbId)
+        .slice(0, 10);
+    } catch {}
+  }
+
+  return {
+    url: targetUrl,
+    finalUrl: `https://www.imdb.com/title/${imdbId}/`,
+    title: meta.name || imdbId,
+    poster: meta.poster || `https://images.metahub.space/poster/medium/${imdbId}/img`,
+    rating: meta.imdbRating ? String(meta.imdbRating) : '',
+    synopsis: meta.description || 'Langsung tekan tombol Putar untuk memilih server streaming.',
+    meta: tags.slice(0, 12),
+    iframeSrc: servers[0]?.resolvedUrl || '',
+    servers,
+    episodes: episodes.slice(0, 200),
+    related,
+  };
+}
+
+// ===================== UNIFIED ROUTERS =====================
+async function handleHome() {
+  if (runtimeConfig.customBridgeUrl) {
+    const r = await fetch(`${runtimeConfig.customBridgeUrl.replace(/\/+$/, '')}/api/home`, {
+      signal: AbortSignal.timeout(10000),
+    });
+    if (r.ok) return r.json();
+  }
+  const mode = runtimeConfig.sourceMode || 'auto';
+  const cacheKey = `home:${mode}`;
+  const cached = getCache(cacheKey);
+  if (cached) return cached;
+
+  let payload;
+  if (mode === 'klik21') payload = await handleKlik21Home();
+  else if (mode === 'lk21') payload = await handleLk21Home();
+  else if (mode === 'global') payload = await handleGlobalHome();
+  else {
+    // Auto chain: Klik21 (fastest + daily 2026 updates + clean players) -> LK21.de -> Global Cinema
+    try {
+      payload = await handleKlik21Home();
+    } catch {
+      try {
+        payload = await handleLk21Home();
+      } catch {
+        payload = await handleGlobalHome();
+      }
+    }
+  }
+  setCache(cacheKey, payload, 10 * 60 * 1000);
+  return payload;
+}
+
+async function handleCatalog(rawPath, page = 1) {
+  if (runtimeConfig.customBridgeUrl) {
+    const r = await fetch(
+      `${runtimeConfig.customBridgeUrl.replace(/\/+$/, '')}/api/catalog?path=${encodeURIComponent(rawPath)}&page=${page}`,
+      { signal: AbortSignal.timeout(10000) }
+    );
+    if (r.ok) return r.json();
+  }
+  const mode = runtimeConfig.sourceMode || 'auto';
+  const cacheKey = `catalog:${mode}:${rawPath}:${page}`;
+  const cached = getCache(cacheKey);
+  if (cached) return cached;
+
+  let payload;
+  if (mode === 'klik21') payload = await handleKlik21Catalog(rawPath, page);
+  else if (mode === 'lk21') payload = await handleLk21Catalog(rawPath, page);
+  else if (mode === 'global') payload = await handleGlobalCatalog(rawPath, page);
+  else {
+    try {
+      payload = await handleKlik21Catalog(rawPath, page);
+    } catch {
+      try {
+        payload = await handleLk21Catalog(rawPath, page);
+      } catch {
+        payload = await handleGlobalCatalog(rawPath, page);
+      }
+    }
+  }
+  setCache(cacheKey, payload, 10 * 60 * 1000);
+  return payload;
+}
+
+async function handleSearch(query, page = 1) {
+  if (runtimeConfig.customBridgeUrl) {
+    const r = await fetch(
+      `${runtimeConfig.customBridgeUrl.replace(/\/+$/, '')}/api/search?q=${encodeURIComponent(query)}&page=${page}`,
+      { signal: AbortSignal.timeout(10000) }
+    );
+    if (r.ok) return r.json();
+  }
+  const mode = runtimeConfig.sourceMode || 'auto';
+  const cacheKey = `search:${mode}:${query.toLowerCase()}:${page}`;
+  const cached = getCache(cacheKey);
+  if (cached) return cached;
+
+  let payload;
+  if (mode === 'klik21') payload = await handleKlik21Search(query);
+  else if (mode === 'lk21') payload = await handleLk21Search(query, page);
+  else if (mode === 'global') payload = await handleGlobalSearch(query);
+  else {
+    // Auto search merges Klik21 + Global if Klik21 has few results
+    try {
+      payload = await handleKlik21Search(query);
+      if (payload.results.length === 0) payload = await handleGlobalSearch(query);
+    } catch {
+      try {
+        payload = await handleLk21Search(query, page);
+        if (payload.results.length === 0) payload = await handleGlobalSearch(query);
+      } catch {
+        payload = await handleGlobalSearch(query);
+      }
+    }
+  }
+  setCache(cacheKey, payload, 5 * 60 * 1000);
+  return payload;
+}
+
+async function handleDetail(targetUrl) {
+  const cacheKey = `detail:${targetUrl}`;
+  const cached = getCache(cacheKey);
+  if (cached) return cached;
+
+  let payload;
+  if (targetUrl.startsWith('cinefilm://global/')) {
+    payload = await handleGlobalDetail(targetUrl);
+  } else if (/klikxxi|klik21|savefilm21|ngefilm|pusatfilm21|kawanfilm21|nomat\.world/i.test(targetUrl)) {
+    payload = await handleKlik21Detail(targetUrl);
+  } else if (runtimeConfig.customBridgeUrl) {
+    const r = await fetch(
+      `${runtimeConfig.customBridgeUrl.replace(/\/+$/, '')}/api/detail?url=${encodeURIComponent(targetUrl)}`,
+      { signal: AbortSignal.timeout(12000) }
+    );
+    if (!r.ok) throw new Error(`Bridge HTTP ${r.status}`);
+    payload = await r.json();
+  } else {
+    payload = await handleLk21Detail(targetUrl);
+  }
   setCache(cacheKey, payload, 10 * 60 * 1000);
   return payload;
 }
 
 async function probeMirrors() {
+  const klikUrls = await discoverKlik21Domains();
   const urls = Array.from(
     new Set([
+      ...klikUrls.slice(0, 4),
       ...(runtimeConfig.customMovieOrigin ? [runtimeConfig.customMovieOrigin] : []),
-      ...DEFAULT_CONFIG.movieMirrors,
-      ...DEFAULT_CONFIG.seriesMirrors,
+      ...DEFAULT_CONFIG.movieMirrors.slice(0, 3),
       `${CINEMETA_CATALOG}/top/catalog/movie/top.json`,
     ])
   );
@@ -1190,7 +1395,7 @@ async function probeMirrors() {
     urls.map(async (url) => {
       const started = Date.now();
       try {
-        const res = await fetchSmart(url, { timeoutMs: 4500, attempts: 1 });
+        const res = await fetchSmart(url, { timeoutMs: 4500 });
         const body = await res.text();
         const blocked = isBlockedOr404(res, body);
         return {
@@ -1218,9 +1423,8 @@ async function probeMirrors() {
 
 async function proxyStream(targetUrl, ref, localOrigin, res) {
   const referer = ref || 'https://playcdn.de/';
-  const upstream = await fetchSmart(targetUrl, { referer, timeoutMs: 20000, attempts: 1 });
+  const upstream = await fetchSmart(targetUrl, { referer, timeoutMs: 20000 });
   const ct = (upstream.headers.get('content-type') || 'application/octet-stream').toLowerCase();
-
   if (ct.includes('mpegurl') || /\.m3u8(\?|$)/i.test(targetUrl)) {
     const text = await upstream.text();
     const refParam = `&ref=${encodeURIComponent(referer)}`;
@@ -1240,41 +1444,38 @@ async function proxyStream(targetUrl, ref, localOrigin, res) {
     res.end(rewritten);
     return;
   }
-
   const outCt = /\.pict(\?|$)/i.test(targetUrl) || ct.includes('image/x-pict') ? 'video/mp2t' : ct;
   const buf = Buffer.from(await upstream.arrayBuffer());
-  res.writeHead(upstream.status, {
-    'Content-Type': outCt,
-    'Access-Control-Allow-Origin': '*',
-  });
+  res.writeHead(upstream.status, { 'Content-Type': outCt, 'Access-Control-Allow-Origin': '*' });
   res.end(buf);
 }
 
-async function proxyEmbed(embedUrl, res) {
-  const unwrapped = await unwrapVideonode(embedUrl);
-  const parsed = new URL(unwrapped);
-  const upstream = await fetchSmart(unwrapped, {
-    referer: `${movieOriginCache.origin || 'https://tv13.lk21official.cc'}/`,
-    timeoutMs: 12000,
-    attempts: 1,
-  });
-  let html = await upstream.text();
-  const baseDir = unwrapped.endsWith('/')
-    ? unwrapped
-    : `${parsed.origin}${parsed.pathname.replace(/[^/]*$/, '')}`;
-  html = html
-    .replace(/<a\b[^>]*id=["']uyeouyeo["'][^>]*>[\s\S]*?<\/a>/gi, '')
-    .replace(/<script\b[^>]*>[\s\S]*?(?:yellowishgather|popads|popcash|exoclick)[\s\S]*?<\/script>/gi, '')
-    .replace(/<head\b[^>]*>/i, (m) => `${m}<base href="${baseDir}">`);
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json; charset=utf-8',
+  '.woff2': 'font/woff2',
+};
 
-  res.writeHead(upstream.status, {
-    'Content-Type': 'text/html; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-  });
-  res.end(html);
+function serveStaticDist(distDir, pathname, res) {
+  if (!distDir || !fs.existsSync(distDir)) return false;
+  const safePath = path.normalize(pathname === '/' ? '/index.html' : pathname).replace(/^(\.\.[/\\])+/, '');
+  let filePath = path.join(distDir, safePath);
+  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    filePath = path.join(distDir, 'index.html');
+  }
+  if (!fs.existsSync(filePath)) return false;
+  const ext = path.extname(filePath).toLowerCase();
+  res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+  fs.createReadStream(filePath).pipe(res);
+  return true;
 }
 
-function startLocalBridgeServer() {
+function startLocalBridgeServer(distDir = '') {
   return new Promise((resolve, reject) => {
     const server = http.createServer(async (req, res) => {
       const origin = `http://127.0.0.1:${server.address().port}`;
@@ -1296,28 +1497,29 @@ function startLocalBridgeServer() {
         res.end(JSON.stringify(data));
       };
 
+      if (!url.pathname.startsWith('/api/')) {
+        if (serveStaticDist(distDir, url.pathname, res)) return;
+        return sendJson({ error: 'Not found' }, 404);
+      }
+
       try {
         if (url.pathname === '/api/health') {
           return sendJson({
             ok: true,
-            engine: 'cinefilm-desktop-bridge',
+            engine: 'cinefilm-desktop-bridge-v2',
             sourceMode: runtimeConfig.sourceMode,
-            lk21Available: movieOriginCache.ok,
+            klik21Available: klik21OriginCache.ok,
+            lk21Available: lk21MovieCache.ok,
           });
         }
         if (url.pathname === '/api/config' && req.method === 'POST') {
           let body = '';
           for await (const chunk of req) body += chunk;
-          const parsed = JSON.parse(body || '{}');
-          setRuntimeConfig(parsed);
+          setRuntimeConfig(JSON.parse(body || '{}'));
           return sendJson({ ok: true, config: runtimeConfig });
         }
-        if (url.pathname === '/api/mirrors') {
-          return sendJson(await probeMirrors());
-        }
-        if (url.pathname === '/api/home') {
-          return sendJson(await handleHome());
-        }
+        if (url.pathname === '/api/mirrors') return sendJson(await probeMirrors());
+        if (url.pathname === '/api/home') return sendJson(await handleHome());
         if (url.pathname === '/api/catalog') {
           const p = url.searchParams.get('path') || '/latest';
           const page = Math.max(1, Number(url.searchParams.get('page') || '1') || 1);
@@ -1341,20 +1543,11 @@ function startLocalBridgeServer() {
           await proxyStream(targetUrl, ref, origin, res);
           return;
         }
-        if (url.pathname === '/api/embed') {
-          const targetUrl = (url.searchParams.get('url') || '').trim();
-          if (!targetUrl) return sendJson({ error: 'Missing url' }, 400);
-          await proxyEmbed(targetUrl, res);
-          return;
-        }
         if (url.pathname === '/api/image') {
           const imgUrl = (url.searchParams.get('url') || '').trim();
           if (!imgUrl) return sendJson({ error: 'Missing url' }, 400);
-          const upstream = await fetchSmart(imgUrl, {
-            referer: `${movieOriginCache.origin || 'https://tv13.lk21official.cc'}/`,
-            timeoutMs: 10000,
-            attempts: 1,
-          });
+          const refOrigin = new URL(imgUrl).origin + '/';
+          const upstream = await fetchSmart(imgUrl, { referer: refOrigin, timeoutMs: 10000 });
           const ct = upstream.headers.get('content-type') || 'image/jpeg';
           const buf = Buffer.from(await upstream.arrayBuffer());
           res.writeHead(upstream.status, {
@@ -1380,7 +1573,4 @@ function startLocalBridgeServer() {
   });
 }
 
-module.exports = {
-  startLocalBridgeServer,
-  setRuntimeConfig,
-};
+module.exports = { startLocalBridgeServer, setRuntimeConfig };

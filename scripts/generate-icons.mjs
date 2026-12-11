@@ -237,6 +237,50 @@ if (fs.existsSync(androidRes)) {
       fs.writeFileSync(path.join(dir, 'ic_launcher_foreground.png'), png);
     }
   }
+
+  // Generate 320x180 Android TV Leanback Banner (drawable/tv_banner.png)
+  const bw = 320;
+  const bh = 180;
+  const banner = Buffer.alloc(bw * bh * 4);
+  const bg = [7, 9, 8, 255];
+  const frameCol = [243, 240, 232, 255];
+  const lineCol = [42, 46, 44, 255];
+  const volt = [212, 255, 63, 255];
+  const setB = (x, y, col) => {
+    if (x < 0 || y < 0 || x >= bw || y >= bh) return;
+    const i = (y * bw + x) * 4;
+    banner[i] = col[0];
+    banner[i + 1] = col[1];
+    banner[i + 2] = col[2];
+    banner[i + 3] = col[3];
+  };
+  for (let y = 0; y < bh; y++) {
+    for (let x = 0; x < bw; x++) {
+      let col = bg;
+      if (y < 6 || y >= bh - 6 || x < 6 || x >= bw - 6) col = lineCol;
+      if (y >= bh - 10 && y < bh - 6 && x >= 24 && x <= 116) col = volt;
+      // Aperture emblem on left
+      if (x >= 32 && x <= 116 && y >= 50 && y <= 130) {
+        const border = x < 39 || x > 109 || y < 57 || y > 123;
+        if (border) col = frameCol;
+      }
+      // Play triangle inside emblem
+      const p1 = [64, 72], p2 = [92, 90], p3 = [64, 108];
+      const sgn = (px, py, ax, ay, bx, by) => (px - bx) * (ay - by) - (ax - bx) * (py - by);
+      const d1 = sgn(x, y, p1[0], p1[1], p2[0], p2[1]);
+      const d2 = sgn(x, y, p2[0], p2[1], p3[0], p3[1]);
+      const d3 = sgn(x, y, p3[0], p3[1], p1[0], p1[1]);
+      if (!((d1 < 0 || d2 < 0 || d3 < 0) && (d1 > 0 || d2 > 0 || d3 > 0))) col = volt;
+      // Minimalist geometric bars representing "CINEFILM TV" on right
+      if (x >= 142 && x <= 284 && y >= 68 && y <= 84) col = frameCol;
+      if (x >= 142 && x <= 240 && y >= 94 && y <= 104) col = lineCol;
+      if (x >= 142 && x <= 202 && y >= 114 && y <= 122) col = volt;
+      setB(x, y, col);
+    }
+  }
+  const drawableDir = path.join(androidRes, 'drawable');
+  fs.mkdirSync(drawableDir, { recursive: true });
+  fs.writeFileSync(path.join(drawableDir, 'tv_banner.png'), encodePNG(bw, bh, banner));
 }
 
 console.log('Generated build-assets/icon.png, build-assets/icon.ico, and public/icon-512.png');

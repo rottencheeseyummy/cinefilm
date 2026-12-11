@@ -113,11 +113,11 @@ const apkOutDir = path.join(APP_DIR, 'build', 'outputs', 'apk', 'release');
 const files = fs.readdirSync(apkOutDir).filter((f) => f.endsWith('.apk'));
 
 for (const file of files) {
-  let targetName = `Cinefilm-1.0.1-Android-${file}`;
-  if (file.includes('universal')) targetName = 'Cinefilm-1.0.1-Android-universal.apk';
-  else if (file.includes('arm64-v8a')) targetName = 'Cinefilm-1.0.1-Android-arm64-v8a.apk';
-  else if (file.includes('armeabi-v7a')) targetName = 'Cinefilm-1.0.1-Android-armeabi-v7a.apk';
-  else if (file.includes('x86_64')) targetName = 'Cinefilm-1.0.1-Android-x86_64.apk';
+  let targetName = `Cinefilm-1.1.0-Android-TV-${file}`;
+  if (file.includes('universal')) targetName = 'Cinefilm-1.1.0-Android-TV-universal.apk';
+  else if (file.includes('arm64-v8a')) targetName = 'Cinefilm-1.1.0-Android-TV-arm64-v8a.apk';
+  else if (file.includes('armeabi-v7a')) targetName = 'Cinefilm-1.1.0-Android-TV-armeabi-v7a.apk';
+  else if (file.includes('x86_64')) targetName = 'Cinefilm-1.1.0-Android-TV-x86_64.apk';
 
   const src = path.join(apkOutDir, file);
   const dst = path.join(RELEASE_DIR, targetName);

@@ -1,46 +1,29 @@
-# CINEFILM
+# CINEFILM v1.1.0
 
-Minimalist kinetic cinema streaming app for **Windows (.exe)** and **Android (.apk)** powered by **LK21.de** (`https://lk21.de/`).
+Minimalist kinetic cinema streaming app for **Windows (.exe)**, **Android (.apk)**, and **Android TV / Google TV** powered by **Klik21**, **LK21.de**, and **Global Cinema Failover**.
 
 ## Visual Identity
 
-Designed with an architectural Swiss-editorial festival aesthetic rather than generic streaming templates:
 - **3 Curated Minimalist Themes**: `A24 Volt` (Obsidian + Bone + Electric Chartreuse), `Criterion Paper` (Warm Alabaster Light + Ink + Vermilion), and `Midnight Cobalt` (Deep Marine + Tungsten Amber).
 - **Kinetic Motion**: 650ms film-aperture curtain reveal, subtle Ken Burns spotlight stage, cursor-tracked 3D magnetic poster tilt, shared-layout spring navigation pills, and optional 35mm analog film grain.
 
 ## Features
 
-- **Live LK21.de Engine**: Automatically starts from `https://lk21.de/`, resolves official active mirrors (`tv13.lk21official.cc`, fallback mirrors) and `nontondrama` for Series/Drakor.
-- **Native Zero-CORS Transport**:
-  - Windows `.exe`: Built-in local Electron HTTP bridge (`127.0.0.1`) with HLS `.m3u8` stream proxy, Referer header injection, `.pict` to `video/mp2t` MIME fix, and ad-script stripping.
-  - Android `.apk`: Native `CapacitorHttp` transport directly on-device with hardware back-button support and orientation-safe video playback.
-- **Full-Featured Cinema Player**:
-  - Multi-server switcher (PlayCDN HLS, P2P, HydraX, Abyss, TurboVIP).
-  - Native `hls.js` player with custom minimalist controls, playback speed (`0.5x–2x`), `-10s/+10s` skip, Picture-in-Picture, Fullscreen, keyboard shortcuts (`Space`, `F`, `M`, `ArrowLeft/Right`), and Auto-Next Episode.
-  - Local `.srt` / `.vtt` subtitle uploader with automatic SRT-to-WebVTT conversion.
-- **Discovery & Search**: Full-bleed spotlight carousel, category rails, Explore filter (Terbaru, Populer, Rating Tertinggi, Rilis Baru, Series/Drakor, 15+ Genres, 8 Countries, Release Years) with pagination, and instant `Ctrl+K` / `/` search overlay.
-- **Personal Library & Portability**: Watchlist, Favorites, Watch History with resume progress bar, and cross-device JSON Backup Export/Import.
-- **Mirror Diagnostics**: Built-in live ping & latency checker in Settings + custom Mirror / Cloudflare Worker Bridge override.
+- **Multi-Source Engine (`Auto: Klik21 -> LK21.de -> Global`)**:
+  - **Klik21 (Primary Fast Source)**: Live daily 2026 updates (`klikxxi.app` + auto-discovered active mirrors via `Website.json`), TV Series, Drakor, Anime, Sub Indo, and clean multi-server players (`StreamAsia Clean HD`, `Hexload`, `Voe`, `LuPlay`).
+  - **LK21.de**: Direct `https://lk21.de/` + `nontondrama` with PlayCDN HLS & P2P/HydraX support.
+  - **Global Cinema Failover**: Cinemeta live catalog + 6 verified embed servers (`VidSrc NL`, `NontonGo Sub Indo`, `Embed.su`, `VidSrc To`, `2Embed`, `VidSrc Net`).
+- **Android TV / Google TV Ready**:
+  - Native Leanback launcher support (`LEANBACK_LAUNCHER` + bespoke 320x180 TV Banner `tv_banner.png`).
+  - Full spatial D-Pad / TV Remote control navigation (`ArrowUp/Down/Left/Right`, `OK/Enter`, `Back`, `MediaPlayPause`, `Rewind/FastForward`) with high-contrast Volt focus rings and overscan-safe padding.
+  - Native Android hardware fullscreen video `WebChromeClient` (`onShowCustomView` / `onHideCustomView`).
+- **Zero-Blank Windows `.exe` Player**:
+  - Serves UI from a real local HTTP origin (`127.0.0.1`) instead of `file://` and strips restrictive `X-Frame-Options` / `frame-ancestors` headers while injecting valid `Referer` headers so embedded video players load reliably without blank black screens.
+- **Full Library & Controls**: Watchlist, Favorites, Watch History + Resume Progress, `.srt`/`.vtt` Subtitle Upload, Playback Speed (`0.5x–2x`), PiP, JSON Backup Export/Import, and Mirror Latency Diagnostics.
 
 ## Downloads
 
-Pre-built binaries for all architectures are available on the [GitHub Releases](https://github.com/rottencheeseyummy/cinefilm/releases) page:
+Pre-built binaries for all versions are on the [GitHub Releases](https://github.com/rottencheeseyummy/cinefilm/releases) page:
 
-- **Windows**:
-  - `Cinefilm-1.0.0-Windows-x64-Setup.exe` (Installer)
-  - `Cinefilm-1.0.0-Windows-x64-Portable.exe` (64-bit Portable)
-  - `Cinefilm-1.0.0-Windows-ia32-Portable.exe` (32-bit Portable)
-- **Android**:
-  - `Cinefilm-1.0.0-Android-universal.apk` (All devices)
-  - `Cinefilm-1.0.0-Android-arm64-v8a.apk` (64-bit ARM)
-  - `Cinefilm-1.0.0-Android-armeabi-v7a.apk` (32-bit ARM)
-  - `Cinefilm-1.0.0-Android-x86_64.apk` (x86_64)
-
-## Build from Source
-
-```bash
-npm install
-npm run build:web
-npm run build:exe   # Builds Windows Installer & Portable .exe
-npm run build:apk   # Builds signed Android .apk (all ABIs + universal)
-```
+- **Windows**: `x64-Setup.exe`, `x64-Portable.exe`, `ia32-Portable.exe`, `Windows-Portable.exe`
+- **Android & Android TV**: `Android-TV-universal.apk`, `Android-TV-arm64-v8a.apk`, `Android-TV-armeabi-v7a.apk`, `Android-TV-x86_64.apk`

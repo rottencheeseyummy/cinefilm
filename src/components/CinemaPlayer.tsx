@@ -16,6 +16,8 @@ import {
   PictureInPicture2,
   SkipForward,
   Server,
+  RefreshCw,
+  Loader2,
 } from 'lucide-react';
 import { useCinema } from '../store/useCinemaStore';
 import { fetchMovieDetail, getStreamUrlForPlayer } from '../services/lk21Client';
@@ -34,6 +36,8 @@ function formatTime(sec: number): string {
 export function CinemaPlayer() {
   const { playback, stopPlayback, startPlayback, recordProgress, history, settings, showToast } = useCinema();
   const [serverIdx, setServerIdx] = useState(0);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [iframeLoaded, setIframeLoaded] = useState(false);
   const [playing, setPlaying] = useState(true);
   const [muted, setMuted] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -73,7 +77,6 @@ export function CinemaPlayer() {
     [activeServer]
   );
 
-  // Next episode finder for Series
   const nextEpisode = useMemo(() => {
     if (!playback?.episode || !playback.detail.episodes.length) return null;
     const idx = playback.detail.episodes.findIndex((e) => e.url === playback.episode?.url);
@@ -83,13 +86,17 @@ export function CinemaPlayer() {
     return null;
   }, [playback]);
 
-  // Reset server index on media change
   useEffect(() => {
     setServerIdx(0);
+    setReloadNonce(0);
     setStreamError('');
+    setIframeLoaded(false);
   }, [playback?.detail.finalUrl]);
 
-  // Record entry in Watch History immediately upon starting playback
+  useEffect(() => {
+    setIframeLoaded(false);
+  }, [serverIdx, reloadNonce]);
+
   useEffect(() => {
     if (!playback) return;
     recordProgress({
@@ -102,7 +109,6 @@ export function CinemaPlayer() {
     });
   }, [playback, recordProgress]);
 
-  // Initialize HLS.js when active server is direct HLS
   useEffect(() => {
     if (!resolved || resolved.mode !== 'hls' || !videoRef.current) return;
     const video = videoRef.current;
@@ -129,13 +135,9 @@ export function CinemaPlayer() {
       hls.on(Hls.Events.MANIFEST_PARSED, onReady);
       hls.on(Hls.Events.ERROR, (_, data) => {
         if (!data.fatal) return;
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-          hls?.startLoad();
-        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          hls?.recoverMediaError();
-        } else {
-          setStreamError('Stream HLS gagal dimuat. Coba pilih server lain di atas.');
-        }
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) hls?.startLoad();
+        else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) hls?.recoverMediaError();
+        else setStreamError('Stream HLS gagal dimuat. Silakan pilih server lain di atas.');
       });
     } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = resolved.url;
@@ -147,26 +149,22 @@ export function CinemaPlayer() {
     };
   }, [resolved?.mode, resolved?.url]);
 
-  // Sync playback rate
   useEffect(() => {
     if (videoRef.current) videoRef.current.playbackRate = speed;
   }, [speed]);
 
-  // Keyboard shortcuts for HLS player
+  // Keyboard & TV Remote Media keys
   useEffect(() => {
     if (!playback) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (document.fullscreenElement) {
-          document.exitFullscreen().catch(() => {});
-        } else {
-          stopPlayback();
-        }
+        if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+        else stopPlayback();
         return;
       }
       const v = videoRef.current;
       if (!v) return;
-      if (e.key === ' ') {
+      if (e.key === ' ' || e.key === 'MediaPlayPause') {
         e.preventDefault();
         if (v.paused) {
           v.play().catch(() => {});
@@ -175,10 +173,10 @@ export function CinemaPlayer() {
           v.pause();
           setPlaying(false);
         }
-      } else if (e.key === 'ArrowRight') {
-        v.currentTime = Math.min(v.duration || 0, v.currentTime + 10);
-      } else if (e.key === 'ArrowLeft') {
-        v.currentTime = Math.max(0, v.currentTime - 10);
+      } else if (e.key === 'MediaFastForward') {
+        v.currentTime = Math.min(v.duration || 0, v.currentTime + 15);
+      } else if (e.key === 'MediaRewind') {
+        v.currentTime = Math.max(0, v.currentTime - 15);
       } else if (e.key.toLowerCase() === 'm') {
         v.muted = !v.muted;
         setMuted(v.muted);
@@ -190,7 +188,6 @@ export function CinemaPlayer() {
     return () => window.removeEventListener('keydown', onKey);
   }, [playback, stopPlayback]);
 
-  // Clean up subtitle object URL
   useEffect(() => {
     return () => {
       if (subUrl) URL.revokeObjectURL(subUrl);
@@ -202,7 +199,7 @@ export function CinemaPlayer() {
   const pokeControls = () => {
     setControlsVisible(true);
     if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
-    hideTimerRef.current = window.setTimeout(() => setControlsVisible(false), 3200);
+    hideTimerRef.current = window.setTimeout(() => setControlsVisible(false), 3600);
   };
 
   const toggleFullscreen = async () => {
@@ -232,11 +229,7 @@ export function CinemaPlayer() {
     if (!nextEpisode) return;
     try {
       const nextDetail = await fetchMovieDetail(nextEpisode.url);
-      startPlayback(
-        playback.item,
-        { ...nextDetail, episodes: playback.detail.episodes },
-        nextEpisode
-      );
+      startPlayback(playback.item, { ...nextDetail, episodes: playback.detail.episodes }, nextEpisode);
     } catch {
       showToast('Gagal memuat episode berikutnya');
     }
@@ -253,15 +246,16 @@ export function CinemaPlayer() {
   return (
     <motion.div
       ref={containerRef}
+      data-tv-scope="player"
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       onMouseMove={pokeControls}
       className="fixed inset-0 z-[70] flex flex-col bg-black text-white select-none"
     >
-      {/* Top Bar: Title + Server Switcher */}
+      {/* Top Bar: Title + Multi-Server Switcher */}
       <div
-        className={`z-20 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-black/85 px-4 py-3 backdrop-blur-md transition-opacity duration-300 ${
+        className={`z-20 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-black/90 px-4 py-3 backdrop-blur-md transition-opacity duration-300 ${
           resolved?.mode === 'hls' && !controlsVisible ? 'opacity-0' : 'opacity-100'
         }`}
       >
@@ -278,21 +272,20 @@ export function CinemaPlayer() {
               {playback.detail.title}
             </div>
             <div className="text-xs text-white/60">
-              {playback.episode ? `${playback.episode.label} · ${playback.episode.title}` : 'LK21 Stream'}
+              {playback.episode ? `${playback.episode.label} · ${playback.episode.title}` : activeServer?.label || 'Stream'}
             </div>
           </div>
         </div>
 
-        {/* Server Switcher */}
         <div className="flex flex-wrap items-center gap-1.5">
           <Server className="mr-1 hidden h-3.5 w-3.5 text-white/50 sm:block" />
           {servers.map((srv, idx) => (
             <button
               key={`${srv.url}-${idx}`}
               onClick={() => setServerIdx(idx)}
-              className="rounded-full px-3 py-1 text-xs font-semibold transition-colors"
+              className="rounded-full px-3 py-1.5 text-xs font-semibold transition-colors"
               style={{
-                backgroundColor: idx === serverIdx ? 'var(--accent)' : 'rgba(255,255,255,0.08)',
+                backgroundColor: idx === serverIdx ? 'var(--accent)' : 'rgba(255,255,255,0.1)',
                 color: idx === serverIdx ? 'var(--accent-fg)' : '#ffffff',
               }}
             >
@@ -300,6 +293,17 @@ export function CinemaPlayer() {
               {srv.mode === 'hls' ? ' · HLS' : ''}
             </button>
           ))}
+
+          {resolved?.mode === 'iframe' && (
+            <button
+              onClick={() => setReloadNonce((n) => n + 1)}
+              className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15 hover:bg-white/10"
+              title="Muat ulang player"
+              aria-label="Muat ulang player"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+          )}
 
           {nextEpisode && (
             <button
@@ -311,11 +315,21 @@ export function CinemaPlayer() {
             </button>
           )}
 
+          <button
+            onClick={toggleFullscreen}
+            className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15 hover:bg-white/10"
+            title="Layar Penuh"
+            aria-label="Layar Penuh"
+          >
+            {fullscreen ? <Minimize className="h-3.5 w-3.5" /> : <Maximize className="h-3.5 w-3.5" />}
+          </button>
+
           {activeServer && (
             <button
               onClick={() => openExternal(activeServer.resolvedUrl || activeServer.url)}
               className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15 hover:bg-white/10"
-              title="Buka Player Eksternal"
+              title="Buka di Browser Eksternal"
+              aria-label="Buka di Browser Eksternal"
             >
               <ExternalLink className="h-3.5 w-3.5" />
             </button>
@@ -330,7 +344,7 @@ export function CinemaPlayer() {
         ) : resolved.mode === 'external' ? (
           <div className="flex max-w-md flex-col items-center gap-4 px-6 text-center">
             <p className="text-sm text-white/75">
-              Server ini membatasi pemutaran tertanam. Gunakan server lain di atas atau buka langsung di browser.
+              Server ini membatasi pemutaran tertanam. Pilih server lain di atas atau buka langsung di browser.
             </p>
             <button
               onClick={() => openExternal(resolved.url)}
@@ -380,18 +394,16 @@ export function CinemaPlayer() {
             </video>
 
             {streamError && (
-              <div className="absolute top-6 left-1/2 -translate-x-1/2 rounded-full bg-black/85 px-4 py-2 text-xs text-white/90 border border-white/15">
+              <div className="absolute top-6 left-1/2 -translate-x-1/2 rounded-full border border-white/15 bg-black/85 px-4 py-2 text-xs text-white/90">
                 {streamError}
               </div>
             )}
 
-            {/* Custom Minimalist HLS Controls */}
             <div
               className={`absolute right-0 bottom-0 left-0 z-20 bg-gradient-to-t from-black/90 via-black/50 to-transparent px-5 pt-12 pb-5 transition-opacity duration-300 ${
                 controlsVisible ? 'opacity-100' : 'opacity-0'
               }`}
             >
-              {/* Scrubber */}
               <div className="mb-3 flex items-center gap-3">
                 <span className="tabular-nums text-xs text-white/80">{formatTime(currentTime)}</span>
                 <input
@@ -454,50 +466,32 @@ export function CinemaPlayer() {
                 </div>
 
                 <div className="flex items-center gap-2">
-                  <input
-                    ref={subInputRef}
-                    type="file"
-                    accept=".srt,.vtt"
-                    onChange={handleSubtitleUpload}
-                    className="hidden"
-                  />
+                  <input ref={subInputRef} type="file" accept=".srt,.vtt" onChange={handleSubtitleUpload} className="hidden" />
                   <button
                     onClick={() => subInputRef.current?.click()}
                     className="inline-flex items-center gap-1.5 rounded-full border border-white/15 px-3 py-1.5 text-xs hover:bg-white/10"
-                    title="Muat subtitle .srt / .vtt"
                   >
                     <Subtitles className="h-3.5 w-3.5" />
                     <span className="hidden sm:inline">{subName ? 'Sub Aktif' : 'Subtitle'}</span>
                   </button>
-
                   <button
                     onClick={() => setSpeed((s) => (s >= 2 ? 0.75 : Number((s + 0.25).toFixed(2))))}
                     className="tabular-nums rounded-full border border-white/15 px-3 py-1.5 text-xs hover:bg-white/10"
                   >
                     {speed}x
                   </button>
-
                   {'pictureInPictureEnabled' in document && (
                     <button
                       onClick={() => {
-                        if (document.pictureInPictureElement) {
-                          document.exitPictureInPicture().catch(() => {});
-                        } else {
-                          videoRef.current?.requestPictureInPicture().catch(() => {});
-                        }
+                        if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+                        else videoRef.current?.requestPictureInPicture().catch(() => {});
                       }}
                       className="flex h-9 w-9 items-center justify-center rounded-full hover:bg-white/10"
-                      title="Picture-in-Picture"
                     >
                       <PictureInPicture2 className="h-4 w-4" />
                     </button>
                   )}
-
-                  <button
-                    onClick={toggleFullscreen}
-                    className="flex h-9 w-9 items-center justify-center rounded-full hover:bg-white/10"
-                    title="Layar Penuh"
-                  >
+                  <button onClick={toggleFullscreen} className="flex h-9 w-9 items-center justify-center rounded-full hover:bg-white/10">
                     {fullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
                   </button>
                 </div>
@@ -505,15 +499,31 @@ export function CinemaPlayer() {
             </div>
           </>
         ) : (
-          <iframe
-            key={resolved.url}
-            src={resolved.url}
-            title={playback.detail.title}
-            allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
-            allowFullScreen
-            referrerPolicy="no-referrer"
-            className="h-full w-full border-0 bg-black"
-          />
+          <div className="relative h-full w-full bg-black">
+            {!iframeLoaded && (
+              <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-black/85">
+                <Loader2 className="h-8 w-8 animate-spin" style={{ color: 'var(--accent)' }} />
+                <div className="text-xs text-white/75">
+                  Memuat {activeServer?.label || 'player'}...
+                </div>
+                {servers.length > 1 && (
+                  <div className="text-[11px] text-white/45">
+                    Jika lambat, pilih server lain di bilah atas
+                  </div>
+                )}
+              </div>
+            )}
+
+            <iframe
+              key={`${resolved.url}-${reloadNonce}`}
+              src={resolved.url}
+              title={playback.detail.title}
+              allow="autoplay; fullscreen; encrypted-media; picture-in-picture; accelerometer; gyroscope"
+              allowFullScreen
+              onLoad={() => setIframeLoaded(true)}
+              className="h-full w-full border-0 bg-black"
+            />
+          </div>
         )}
       </div>
     </motion.div>

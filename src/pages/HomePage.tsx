@@ -12,7 +12,7 @@ interface HomePageProps {
 }
 
 export function HomePage({ onJumpToCatalog }: HomePageProps) {
-  const { openMovie, history } = useCinema();
+  const { openMovie, history, settings } = useCinema();
   const [data, setData] = useState<HomePayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -24,7 +24,7 @@ export function HomePage({ onJumpToCatalog }: HomePageProps) {
       const res = await fetchHome();
       setData(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Gagal memuat beranda LK21');
+      setError(err instanceof Error ? err.message : 'Gagal memuat beranda');
     } finally {
       setLoading(false);
     }
@@ -32,7 +32,7 @@ export function HomePage({ onJumpToCatalog }: HomePageProps) {
 
   useEffect(() => {
     load();
-  }, [load]);
+  }, [load, settings.sourceMode, settings.customKlik21Mirror, settings.customMovieMirror]);
 
   const progressMap = useMemo(() => {
     const map: Record<string, { percent: number; label?: string }> = {};

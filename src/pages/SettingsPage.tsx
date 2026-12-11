@@ -32,6 +32,7 @@ const THEMES: Array<{
 
 export function SettingsPage() {
   const { settings, updateSettings, showToast } = useCinema();
+  const [klik21Mirror, setKlik21Mirror] = useState(settings.customKlik21Mirror);
   const [movieMirror, setMovieMirror] = useState(settings.customMovieMirror);
   const [seriesMirror, setSeriesMirror] = useState(settings.customSeriesMirror);
   const [bridgeUrl, setBridgeUrl] = useState(settings.customBridgeUrl);
@@ -40,11 +41,12 @@ export function SettingsPage() {
 
   const handleSaveNetwork = () => {
     updateSettings({
+      customKlik21Mirror: klik21Mirror.trim(),
       customMovieMirror: movieMirror.trim(),
       customSeriesMirror: seriesMirror.trim(),
       customBridgeUrl: bridgeUrl.trim(),
     });
-    showToast('Konfigurasi jaringan LK21 disimpan');
+    showToast('Konfigurasi sumber & mirror disimpan');
   };
 
   const handleProbe = async () => {
@@ -145,18 +147,24 @@ export function SettingsPage() {
             checked={settings.autoPlayNext}
             onChange={(v) => updateSettings({ autoPlayNext: v })}
           />
+          <ToggleRow
+            label="Mode Android TV (Remote D-Pad & Overscan)"
+            desc="Aktifkan fokus cincin besar dan navigasi panah remote untuk Android TV / Google TV / Smart TV."
+            checked={settings.tvMode}
+            onChange={(v) => updateSettings({ tvMode: v })}
+          />
         </div>
       </section>
 
-      {/* LK21 Mirror & Bridge Settings */}
+      {/* Source & Mirror Settings */}
       <section className="mb-12 border-t pt-8" style={{ borderColor: 'var(--line)' }}>
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="font-display text-lg font-bold" style={{ color: 'var(--fg)' }}>
-              Sumber LK21.de &amp; Mirror Failover
+              Sumber Klik21, LK21.de &amp; Failover
             </h2>
             <p className="mt-1 text-xs" style={{ color: 'var(--fg-muted)' }}>
-              Default memulai dari https://lk21.de dan mengikuti redirect mirror resmi secara otomatis.
+              Mode Auto memprioritaskan Klik21 (update cepat + player bersih), lalu LK21.de, lalu Global Cinema.
             </p>
           </div>
           <button
@@ -175,11 +183,12 @@ export function SettingsPage() {
             <label className="mb-2 block text-xs font-medium" style={{ color: 'var(--fg-muted)' }}>
               Mode Sumber Katalog
             </label>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
               {[
-                { id: 'auto' as const, label: 'Auto (LK21 + Failover)', sub: 'LK21.de utama, otomatis failover bila diblokir' },
-                { id: 'lk21' as const, label: 'LK21.de Langsung', sub: 'Hanya fetch langsung dari lk21.de' },
-                { id: 'global' as const, label: 'Global Cinema', sub: 'Cinemeta + 6 server (NontonGo Sub Indo, VidSrc)' },
+                { id: 'auto' as const, label: 'Auto (Terbaik)', sub: 'Klik21 -> LK21 -> Global otomatis' },
+                { id: 'klik21' as const, label: 'Klik21 (Cepat)', sub: 'KlikXXi 2026 + StreamAsia Clean HD' },
+                { id: 'lk21' as const, label: 'LK21.de', sub: 'Fetch langsung dari lk21.de' },
+                { id: 'global' as const, label: 'Global Cinema', sub: 'Cinemeta + 6 server (VidSrc, NontonGo)' },
               ].map((opt) => {
                 const active = settings.sourceMode === opt.id;
                 return (
@@ -206,6 +215,20 @@ export function SettingsPage() {
                 );
               })}
             </div>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-medium" style={{ color: 'var(--fg-muted)' }}>
+              Custom Mirror Klik21 (opsional, default otomatis dari klikxxi.app)
+            </label>
+            <input
+              type="url"
+              value={klik21Mirror}
+              onChange={(e) => setKlik21Mirror(e.target.value)}
+              placeholder="https://klikxxi.app"
+              className="w-full rounded-lg border px-3.5 py-2.5 text-sm outline-none focus:border-[var(--accent)]"
+              style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--line)', color: 'var(--fg)' }}
+            />
           </div>
 
           <div>
@@ -313,7 +336,7 @@ export function SettingsPage() {
       </section>
 
       <footer className="border-t pt-6 text-xs" style={{ borderColor: 'var(--line)', color: 'var(--fg-subtle)' }}>
-        Cinefilm v1.0.1 · Cross-Platform Windows (.exe) &amp; Android (.apk) · github.com/rottencheeseyummy
+        Cinefilm v1.1.0 · Windows (.exe) &amp; Android / Android TV (.apk) · github.com/rottencheeseyummy
       </footer>
     </div>
   );

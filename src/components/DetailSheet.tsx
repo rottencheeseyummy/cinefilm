@@ -114,6 +114,7 @@ export function DetailSheet() {
     <AnimatePresence>
       {selectedMovie && (
         <motion.div
+          data-tv-scope="detail"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}

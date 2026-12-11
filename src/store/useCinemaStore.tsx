@@ -117,6 +117,7 @@ export function CinemaProvider({ children }: { children: React.ReactNode }) {
     syncEngineSettings(settings);
   }, [
     settings.sourceMode,
+    settings.customKlik21Mirror,
     settings.customMovieMirror,
     settings.customSeriesMirror,
     settings.customBridgeUrl,

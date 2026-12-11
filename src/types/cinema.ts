@@ -94,12 +94,16 @@ export interface WatchProgressItem {
   updatedAt: number;
 }
 
+export type SourceMode = 'auto' | 'klik21' | 'lk21' | 'global';
+
 export interface AppSettings {
   theme: ThemeId;
   filmGrain: boolean;
   reducedMotion: boolean;
   autoPlayNext: boolean;
-  sourceMode: 'auto' | 'lk21' | 'global';
+  tvMode: boolean;
+  sourceMode: SourceMode;
+  customKlik21Mirror: string;
   customMovieMirror: string;
   customSeriesMirror: string;
   customBridgeUrl: string;
