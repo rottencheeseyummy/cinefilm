@@ -1,0 +1,44 @@
+{
+  "appId": "id.rottencheeseyummy.cinefilm",
+  "productName": "Cinefilm",
+  "copyright": "Copyright © 2026 rottencheeseyummy",
+  "directories": {
+    "output": "release/windows",
+    "buildResources": "build-assets"
+  },
+  "files": [
+    "dist/**/*",
+    "electron/**/*",
+    "build-assets/icon.png",
+    "build-assets/icon.ico",
+    "package.json"
+  ],
+  "asar": true,
+  "win": {
+    "icon": "build-assets/icon.ico",
+    "target": [
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      },
+      {
+        "target": "portable",
+        "arch": ["x64", "ia32"]
+      }
+    ]
+  },
+  "nsis": {
+    "artifactName": "Cinefilm-${version}-Windows-${arch}-Setup.${ext}",
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "perMachine": false,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "Cinefilm",
+    "installerIcon": "build-assets/icon.ico",
+    "uninstallerIcon": "build-assets/icon.ico"
+  },
+  "portable": {
+    "artifactName": "Cinefilm-${version}-Windows-${arch}-Portable.${ext}"
+  }
+}
