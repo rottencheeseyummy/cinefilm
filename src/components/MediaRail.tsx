@@ -23,9 +23,9 @@ export function MediaRail({ title, items, onSelect, onSeeAll, progressMap }: Med
   };
 
   return (
-    <section className="mx-auto w-full max-w-[1440px] px-5 py-6 md:px-10">
-      <div className="mb-4 flex items-end justify-between gap-4 border-b pb-3" style={{ borderColor: 'var(--line)' }}>
-        <h2 className="font-display text-xl font-bold tracking-tight md:text-2xl" style={{ color: 'var(--fg)' }}>
+    <section className="tv-rail-section mx-auto w-full max-w-[1440px] px-5 py-6 md:px-10">
+      <div className="mb-3 flex items-end justify-between gap-4 border-b pb-2.5" style={{ borderColor: 'var(--line)' }}>
+        <h2 className="font-display text-lg font-bold tracking-tight md:text-xl" style={{ color: 'var(--fg)' }}>
           {title}
         </h2>
 
@@ -41,6 +41,7 @@ export function MediaRail({ title, items, onSelect, onSeeAll, progressMap }: Med
           )}
           <div className="hidden items-center gap-1.5 sm:flex">
             <button
+              tabIndex={-1}
               onClick={() => scrollByDir(-1)}
               aria-label="Geser kiri"
               className="flex h-8 w-8 items-center justify-center rounded-full border transition-colors hover:border-[var(--line-strong)]"
@@ -49,6 +50,7 @@ export function MediaRail({ title, items, onSelect, onSeeAll, progressMap }: Med
               <ChevronLeft className="h-4 w-4" />
             </button>
             <button
+              tabIndex={-1}
               onClick={() => scrollByDir(1)}
               aria-label="Geser kanan"
               className="flex h-8 w-8 items-center justify-center rounded-full border transition-colors hover:border-[var(--line-strong)]"
@@ -62,14 +64,15 @@ export function MediaRail({ title, items, onSelect, onSeeAll, progressMap }: Med
 
       <div
         ref={scrollerRef}
-        className="hide-scrollbar flex gap-4 overflow-x-auto pb-2 snap-x snap-mandatory"
+        data-tv-row="true"
+        className="hide-scrollbar flex gap-3.5 overflow-x-auto pb-2 snap-x snap-mandatory"
       >
         {items.map((item, idx) => {
           const prog = progressMap?.[item.id];
           return (
             <div
               key={`${item.id}-${idx}`}
-              className="w-[146px] shrink-0 snap-start sm:w-[168px] md:w-[186px]"
+              className="tv-rail-card w-[134px] shrink-0 snap-start sm:w-[152px] md:w-[168px]"
             >
               <MovieCard
                 item={item}

@@ -112,6 +112,10 @@ export interface AppSettings {
 
 declare global {
   interface Window {
+    AndroidTvBridge?: {
+      isTvDevice: () => boolean;
+      tapNormalized: (xRatio: number, yRatio: number) => void;
+    };
     cinefilmDesktop?: {
       isElectron: boolean;
       platform: string;
@@ -121,6 +125,7 @@ declare global {
       close: () => Promise<void>;
       isMaximized: () => Promise<boolean>;
       openExternal: (url: string) => Promise<void>;
+      clickAt: (x: number, y: number) => Promise<void>;
       onMaximizeChange: (cb: (isMax: boolean) => void) => () => void;
     };
   }

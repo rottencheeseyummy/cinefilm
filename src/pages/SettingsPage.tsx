@@ -336,7 +336,7 @@ export function SettingsPage() {
       </section>
 
       <footer className="border-t pt-6 text-xs" style={{ borderColor: 'var(--line)', color: 'var(--fg-subtle)' }}>
-        Cinefilm v1.1.0 · Windows (.exe) &amp; Android / Android TV (.apk) · github.com/rottencheeseyummy
+        Cinefilm v1.1.1 · Windows (.exe) &amp; Android / Android TV (.apk) · github.com/rottencheeseyummy
       </footer>
     </div>
   );

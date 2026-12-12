@@ -1,9 +1,14 @@
 package id.rottencheeseyummy.cinefilm;
 
+import android.app.UiModeManager;
 import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
 import android.os.Bundle;
+import android.os.SystemClock;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -14,10 +19,16 @@ public class MainActivity extends BridgeActivity {
     private View customView;
     private WebChromeClient.CustomViewCallback customViewCallback;
     private FrameLayout fullscreenContainer;
+    private boolean isTelevision = false;
+    private boolean bridgeAttached = false;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        UiModeManager uiModeManager = (UiModeManager) getSystemService(UI_MODE_SERVICE);
+        if (uiModeManager != null) {
+            isTelevision = uiModeManager.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION;
+        }
         configureCinemaWebView();
     }
 
@@ -25,6 +36,32 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         configureCinemaWebView();
+    }
+
+    public class AndroidTvBridge {
+        @JavascriptInterface
+        public boolean isTvDevice() {
+            return isTelevision;
+        }
+
+        // Dispatch a real native touch tap onto the WebView at normalized (xRatio, yRatio)
+        // so Android TV Remote OK can trigger Play/Pause inside cross-origin video iframes.
+        @JavascriptInterface
+        public void tapNormalized(final float xRatio, final float yRatio) {
+            runOnUiThread(() -> {
+                if (bridge == null || bridge.getWebView() == null) return;
+                WebView webView = bridge.getWebView();
+                float x = Math.max(1f, Math.min(webView.getWidth() - 1f, webView.getWidth() * xRatio));
+                float y = Math.max(1f, Math.min(webView.getHeight() - 1f, webView.getHeight() * yRatio));
+                long downTime = SystemClock.uptimeMillis();
+                MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0);
+                MotionEvent up = MotionEvent.obtain(downTime, downTime + 60, MotionEvent.ACTION_UP, x, y, 0);
+                webView.dispatchTouchEvent(down);
+                webView.dispatchTouchEvent(up);
+                down.recycle();
+                up.recycle();
+            });
+        }
     }
 
     private void configureCinemaWebView() {
@@ -38,9 +75,17 @@ public class MainActivity extends BridgeActivity {
         settings.setAllowContentAccess(true);
         settings.setUseWideViewPort(true);
         settings.setLoadWithOverviewMode(true);
+        if (isTelevision) {
+            settings.setTextZoom(90);
+        }
         webView.setFocusable(true);
         webView.setFocusableInTouchMode(true);
         webView.requestFocus();
+
+        if (!bridgeAttached) {
+            webView.addJavascriptInterface(new AndroidTvBridge(), "AndroidTvBridge");
+            bridgeAttached = true;
+        }
 
         webView.setWebChromeClient(new WebChromeClient() {
             @Override

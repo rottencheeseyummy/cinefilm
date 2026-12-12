@@ -164,23 +164,61 @@ body,
   }
 }
 
-/* Android TV / D-Pad Remote Control Focus Rings & Overscan Safety */
+/* Android TV / D-Pad Remote Control Focus Rings, Compact Scale & Overscan Safety */
 body.tv-mode :focus,
 body.tv-nav-active :focus-visible {
   outline: 3px solid var(--accent) !important;
-  outline-offset: 3px;
+  outline-offset: 2px;
   border-radius: 10px;
   transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), outline-color 150ms ease;
 }
 
 body.tv-mode button:focus,
 body.tv-nav-active button:focus-visible {
-  transform: scale(1.035);
+  transform: scale(1.03);
   z-index: 15;
 }
 
 body.tv-mode main {
-  padding-left: 1.5rem;
-  padding-right: 1.5rem;
+  padding-left: 1rem;
+  padding-right: 1rem;
 }
+
+/* Compact proportional sizing on Android TV (960x540 logical dp screens) */
+body.tv-mode .tv-hero {
+  min-height: 40vh !important;
+  max-height: 310px !important;
+  padding-top: 4.25rem !important;
+  padding-bottom: 1.25rem !important;
+}
+
+body.tv-mode .tv-hero-title {
+  font-size: 1.85rem !important;
+  line-height: 1.05 !important;
+}
+
+body.tv-mode .tv-rail-section {
+  padding-top: 0.75rem !important;
+  padding-bottom: 0.75rem !important;
+}
+
+body.tv-mode .tv-rail-card {
+  width: 118px !important;
+}
+
+body.tv-mode .tv-grid {
+  grid-template-columns: repeat(6, minmax(0, 1fr)) !important;
+  gap: 0.75rem !important;
+}
+
+@media (max-width: 720px) {
+  body.tv-mode .tv-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+  }
+}
+
+body.tv-mode .tv-header-inner {
+  height: 3.1rem !important;
+}
+
 

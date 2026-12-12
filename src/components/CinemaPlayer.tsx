@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import { motion } from 'framer-motion';
 import {
@@ -18,6 +18,8 @@ import {
   Server,
   RefreshCw,
   Loader2,
+  EyeOff,
+  Eye,
 } from 'lucide-react';
 import { useCinema } from '../store/useCinemaStore';
 import { fetchMovieDetail, getStreamUrlForPlayer } from '../services/lk21Client';
@@ -47,10 +49,13 @@ export function CinemaPlayer() {
   const [subUrl, setSubUrl] = useState<string | null>(null);
   const [subName, setSubName] = useState<string>('');
   const [controlsVisible, setControlsVisible] = useState(true);
+  const [barsHidden, setBarsHidden] = useState(false);
   const [streamError, setStreamError] = useState('');
 
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const primaryPlayBtnRef = useRef<HTMLButtonElement>(null);
   const subInputRef = useRef<HTMLInputElement>(null);
   const hideTimerRef = useRef<number | null>(null);
 
@@ -86,12 +91,62 @@ export function CinemaPlayer() {
     return null;
   }, [playback]);
 
+  // Trigger a real hardware tap/click inside the embedded iframe at relative (rx, ry)
+  const tapIframeAt = useCallback((rx = 0.5, ry = 0.5) => {
+    const el = iframeRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const px = rect.left + rect.width * rx;
+    const py = rect.top + rect.height * ry;
+
+    if (window.AndroidTvBridge?.tapNormalized) {
+      const nx = px / Math.max(1, window.innerWidth);
+      const ny = py / Math.max(1, window.innerHeight);
+      window.AndroidTvBridge.tapNormalized(nx, ny);
+      return;
+    }
+    if (window.cinefilmDesktop?.clickAt) {
+      window.cinefilmDesktop.clickAt(px, py).catch(() => {});
+      return;
+    }
+    el.focus();
+  }, []);
+
+  const handleTogglePlayPause = useCallback(() => {
+    if (resolved?.mode === 'hls') {
+      const v = videoRef.current;
+      if (!v) return;
+      if (v.paused) {
+        v.play().catch(() => {});
+        setPlaying(true);
+      } else {
+        v.pause();
+        setPlaying(false);
+      }
+      return;
+    }
+    if (resolved?.mode === 'iframe') {
+      tapIframeAt(0.5, 0.5);
+      setPlaying((p) => !p);
+    }
+  }, [resolved?.mode, tapIframeAt]);
+
   useEffect(() => {
     setServerIdx(0);
     setReloadNonce(0);
     setStreamError('');
     setIframeLoaded(false);
+    setBarsHidden(false);
   }, [playback?.detail.finalUrl]);
+
+  // Auto-focus primary Play/Pause button when player opens so TV Remote is never stuck in top bar
+  useEffect(() => {
+    if (!playback) return;
+    const t = window.setTimeout(() => {
+      primaryPlayBtnRef.current?.focus({ preventScroll: true });
+    }, 180);
+    return () => window.clearTimeout(t);
+  }, [playback?.detail.finalUrl, serverIdx]);
 
   useEffect(() => {
     setIframeLoaded(false);
@@ -153,7 +208,6 @@ export function CinemaPlayer() {
     if (videoRef.current) videoRef.current.playbackRate = speed;
   }, [speed]);
 
-  // Keyboard & TV Remote Media keys
   useEffect(() => {
     if (!playback) return;
     const onKey = (e: KeyboardEvent) => {
@@ -162,18 +216,18 @@ export function CinemaPlayer() {
         else stopPlayback();
         return;
       }
+      if (barsHidden && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+        setBarsHidden(false);
+        return;
+      }
+      if (e.key === 'MediaPlayPause' || (e.key === ' ' && document.activeElement?.tagName !== 'BUTTON')) {
+        e.preventDefault();
+        handleTogglePlayPause();
+        return;
+      }
       const v = videoRef.current;
       if (!v) return;
-      if (e.key === ' ' || e.key === 'MediaPlayPause') {
-        e.preventDefault();
-        if (v.paused) {
-          v.play().catch(() => {});
-          setPlaying(true);
-        } else {
-          v.pause();
-          setPlaying(false);
-        }
-      } else if (e.key === 'MediaFastForward') {
+      if (e.key === 'MediaFastForward') {
         v.currentTime = Math.min(v.duration || 0, v.currentTime + 15);
       } else if (e.key === 'MediaRewind') {
         v.currentTime = Math.max(0, v.currentTime - 15);
@@ -186,7 +240,7 @@ export function CinemaPlayer() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [playback, stopPlayback]);
+  }, [playback, stopPlayback, barsHidden, handleTogglePlayPause]);
 
   useEffect(() => {
     return () => {
@@ -254,88 +308,82 @@ export function CinemaPlayer() {
       className="fixed inset-0 z-[70] flex flex-col bg-black text-white select-none"
     >
       {/* Top Bar: Title + Multi-Server Switcher */}
-      <div
-        className={`z-20 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-black/90 px-4 py-3 backdrop-blur-md transition-opacity duration-300 ${
-          resolved?.mode === 'hls' && !controlsVisible ? 'opacity-0' : 'opacity-100'
-        }`}
-      >
-        <div className="flex min-w-0 items-center gap-3">
-          <button
-            onClick={stopPlayback}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/15 bg-white/5 transition-colors hover:bg-white/15"
-            aria-label="Kembali"
-          >
-            <ArrowLeft className="h-4 w-4" />
-          </button>
-          <div className="min-w-0">
-            <div className="font-display truncate text-sm font-bold md:text-base">
-              {playback.detail.title}
-            </div>
-            <div className="text-xs text-white/60">
-              {playback.episode ? `${playback.episode.label} · ${playback.episode.title}` : activeServer?.label || 'Stream'}
+      {!barsHidden && (
+        <div
+          data-tv-player-bar="true"
+          className={`z-20 flex flex-wrap items-center justify-between gap-2.5 border-b border-white/10 bg-black/92 px-4 py-2.5 backdrop-blur-md transition-opacity duration-300 ${
+            resolved?.mode === 'hls' && !controlsVisible ? 'opacity-0' : 'opacity-100'
+          }`}
+        >
+          <div className="flex min-w-0 items-center gap-3">
+            <button
+              onClick={stopPlayback}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/15 bg-white/5 transition-colors hover:bg-white/15"
+              aria-label="Kembali"
+            >
+              <ArrowLeft className="h-4 w-4" />
+            </button>
+            <div className="min-w-0">
+              <div className="font-display truncate text-sm font-bold md:text-base">
+                {playback.detail.title}
+              </div>
+              <div className="text-xs text-white/60">
+                {playback.episode ? `${playback.episode.label} · ${playback.episode.title}` : activeServer?.label || 'Stream'}
+              </div>
             </div>
           </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Server className="mr-1 hidden h-3.5 w-3.5 text-white/50 sm:block" />
+            {servers.map((srv, idx) => (
+              <button
+                key={`${srv.url}-${idx}`}
+                onClick={() => setServerIdx(idx)}
+                className="rounded-full px-3 py-1.5 text-xs font-semibold transition-colors"
+                style={{
+                  backgroundColor: idx === serverIdx ? 'var(--accent)' : 'rgba(255,255,255,0.1)',
+                  color: idx === serverIdx ? 'var(--accent-fg)' : '#ffffff',
+                }}
+              >
+                {srv.label}
+                {srv.mode === 'hls' ? ' · HLS' : ''}
+              </button>
+            ))}
+
+            {resolved?.mode === 'iframe' && (
+              <button
+                onClick={() => setReloadNonce((n) => n + 1)}
+                className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15 hover:bg-white/10"
+                title="Muat ulang player"
+                aria-label="Muat ulang player"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </button>
+            )}
+
+            {nextEpisode && (
+              <button
+                onClick={handlePlayNext}
+                className="inline-flex items-center gap-1 rounded-full border border-white/20 px-3 py-1 text-xs font-medium hover:bg-white/10"
+              >
+                <SkipForward className="h-3.5 w-3.5" />
+                {nextEpisode.label}
+              </button>
+            )}
+
+            {activeServer && (
+              <button
+                onClick={() => openExternal(activeServer.resolvedUrl || activeServer.url)}
+                className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15 hover:bg-white/10"
+                title="Buka di Browser Eksternal"
+                aria-label="Buka di Browser Eksternal"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
         </div>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Server className="mr-1 hidden h-3.5 w-3.5 text-white/50 sm:block" />
-          {servers.map((srv, idx) => (
-            <button
-              key={`${srv.url}-${idx}`}
-              onClick={() => setServerIdx(idx)}
-              className="rounded-full px-3 py-1.5 text-xs font-semibold transition-colors"
-              style={{
-                backgroundColor: idx === serverIdx ? 'var(--accent)' : 'rgba(255,255,255,0.1)',
-                color: idx === serverIdx ? 'var(--accent-fg)' : '#ffffff',
-              }}
-            >
-              {srv.label}
-              {srv.mode === 'hls' ? ' · HLS' : ''}
-            </button>
-          ))}
-
-          {resolved?.mode === 'iframe' && (
-            <button
-              onClick={() => setReloadNonce((n) => n + 1)}
-              className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15 hover:bg-white/10"
-              title="Muat ulang player"
-              aria-label="Muat ulang player"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-            </button>
-          )}
-
-          {nextEpisode && (
-            <button
-              onClick={handlePlayNext}
-              className="inline-flex items-center gap-1 rounded-full border border-white/20 px-3 py-1 text-xs font-medium hover:bg-white/10"
-            >
-              <SkipForward className="h-3.5 w-3.5" />
-              {nextEpisode.label}
-            </button>
-          )}
-
-          <button
-            onClick={toggleFullscreen}
-            className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15 hover:bg-white/10"
-            title="Layar Penuh"
-            aria-label="Layar Penuh"
-          >
-            {fullscreen ? <Minimize className="h-3.5 w-3.5" /> : <Maximize className="h-3.5 w-3.5" />}
-          </button>
-
-          {activeServer && (
-            <button
-              onClick={() => openExternal(activeServer.resolvedUrl || activeServer.url)}
-              className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15 hover:bg-white/10"
-              title="Buka di Browser Eksternal"
-              aria-label="Buka di Browser Eksternal"
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-            </button>
-          )}
-        </div>
-      </div>
+      )}
 
       {/* Main Video Stage */}
       <div className="relative flex flex-1 items-center justify-center overflow-hidden bg-black">
@@ -347,6 +395,8 @@ export function CinemaPlayer() {
               Server ini membatasi pemutaran tertanam. Pilih server lain di atas atau buka langsung di browser.
             </p>
             <button
+              ref={primaryPlayBtnRef}
+              data-tv-player-stage="true"
               onClick={() => openExternal(resolved.url)}
               className="inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-sm font-semibold"
               style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
@@ -380,12 +430,7 @@ export function CinemaPlayer() {
               onEnded={() => {
                 if (settings.autoPlayNext && nextEpisode) handlePlayNext();
               }}
-              onClick={() => {
-                const v = videoRef.current;
-                if (!v) return;
-                if (v.paused) v.play().catch(() => {});
-                else v.pause();
-              }}
+              onClick={handleTogglePlayPause}
               className="h-full w-full object-contain"
             >
               {subUrl && (
@@ -400,6 +445,7 @@ export function CinemaPlayer() {
             )}
 
             <div
+              data-tv-player-controls="true"
               className={`absolute right-0 bottom-0 left-0 z-20 bg-gradient-to-t from-black/90 via-black/50 to-transparent px-5 pt-12 pb-5 transition-opacity duration-300 ${
                 controlsVisible ? 'opacity-100' : 'opacity-0'
               }`}
@@ -424,16 +470,14 @@ export function CinemaPlayer() {
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={() => {
-                      const v = videoRef.current;
-                      if (!v) return;
-                      if (v.paused) v.play().catch(() => {});
-                      else v.pause();
-                    }}
-                    className="flex h-10 w-10 items-center justify-center rounded-full"
+                    ref={primaryPlayBtnRef}
+                    data-tv-player-stage="true"
+                    onClick={handleTogglePlayPause}
+                    className="inline-flex h-10 items-center gap-2 rounded-full px-4 text-xs font-bold"
                     style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
                   >
-                    {playing ? <Pause className="h-4 w-4 fill-current" /> : <Play className="ml-0.5 h-4 w-4 fill-current" />}
+                    {playing ? <Pause className="h-4 w-4 fill-current" /> : <Play className="h-4 w-4 fill-current" />}
+                    <span>{playing ? 'Jeda' : 'Putar'}</span>
                   </button>
                   <button
                     onClick={() => {
@@ -508,13 +552,14 @@ export function CinemaPlayer() {
                 </div>
                 {servers.length > 1 && (
                   <div className="text-[11px] text-white/45">
-                    Jika lambat, pilih server lain di bilah atas
+                    Tekan Panah Atas untuk ganti server jika lambat
                   </div>
                 )}
               </div>
             )}
 
             <iframe
+              ref={iframeRef}
               key={`${resolved.url}-${reloadNonce}`}
               src={resolved.url}
               title={playback.detail.title}
@@ -526,6 +571,65 @@ export function CinemaPlayer() {
           </div>
         )}
       </div>
+
+      {/* Bottom TV Remote Control Bar for Iframe Embed Players (never stuck in top navbar!) */}
+      {resolved?.mode === 'iframe' && (
+        <div
+          data-tv-player-controls="true"
+          className="z-20 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 bg-black/92 px-4 py-2.5 backdrop-blur-md"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              ref={primaryPlayBtnRef}
+              data-tv-player-stage="true"
+              onClick={handleTogglePlayPause}
+              className="inline-flex items-center gap-2 rounded-full px-4 py-2 text-xs font-bold transition-transform active:scale-95"
+              style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
+            >
+              {playing ? <Pause className="h-3.5 w-3.5 fill-current" /> : <Play className="h-3.5 w-3.5 fill-current" />}
+              <span>Putar / Jeda (OK)</span>
+            </button>
+
+            <button
+              onClick={() => tapIframeAt(0.25, 0.5)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-3 py-2 text-xs font-medium hover:bg-white/15"
+              title="Tap sisi kiri video"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Mundur</span>
+            </button>
+
+            <button
+              onClick={() => tapIframeAt(0.75, 0.5)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-3 py-2 text-xs font-medium hover:bg-white/15"
+              title="Tap sisi kanan video"
+            >
+              <RotateCw className="h-3.5 w-3.5" />
+              <span>Maju</span>
+            </button>
+
+            <button
+              onClick={toggleFullscreen}
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-3 py-2 text-xs font-medium hover:bg-white/15"
+            >
+              {fullscreen ? <Minimize className="h-3.5 w-3.5" /> : <Maximize className="h-3.5 w-3.5" />}
+              <span>Layar Penuh</span>
+            </button>
+
+            <button
+              onClick={() => setBarsHidden((b) => !b)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-3 py-2 text-xs font-medium hover:bg-white/15"
+            >
+              {barsHidden ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+              <span>{barsHidden ? 'Tampilkan Atas' : 'Sembunyikan Atas'}</span>
+            </button>
+          </div>
+
+          <span className="hidden text-[11px] text-white/45 md:inline">
+            Panah Atas: Ganti Server · OK: Putar / Jeda · Back: Keluar
+          </span>
+        </div>
+      )}
     </motion.div>
   );
 }

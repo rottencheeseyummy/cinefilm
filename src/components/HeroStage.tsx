@@ -30,7 +30,10 @@ export function HeroStage({ items, onOpenDetail }: HeroStageProps) {
   const saved = isInWatchlist(active.id);
 
   return (
-    <section className="relative flex min-h-[76vh] w-full items-end overflow-hidden pt-24 pb-12 md:min-h-[82vh] md:pb-16">
+    <section
+      data-tv-section="hero"
+      className="tv-hero relative flex min-h-[76vh] w-full items-end overflow-hidden pt-24 pb-12 md:min-h-[82vh] md:pb-16"
+    >
       {/* Full-Bleed Ambient Backdrop */}
       <AnimatePresence mode="wait">
         <motion.div
@@ -93,7 +96,7 @@ export function HeroStage({ items, onOpenDetail }: HeroStageProps) {
             </div>
 
             <h1
-              className="font-display text-4xl leading-[0.98] font-extrabold sm:text-5xl md:text-6xl"
+              className="tv-hero-title font-display text-4xl leading-[0.98] font-extrabold sm:text-5xl md:text-6xl"
               style={{ color: 'var(--fg)' }}
             >
               {active.title}
@@ -145,6 +148,7 @@ export function HeroStage({ items, onOpenDetail }: HeroStageProps) {
             <div className="flex flex-col items-end gap-3">
               <div className="flex items-center gap-1.5">
                 <button
+                  tabIndex={-1}
                   onClick={() => setIndex((i) => (i - 1 + pool.length) % pool.length)}
                   aria-label="Sebelumnya"
                   className="flex h-9 w-9 items-center justify-center rounded-full border transition-colors hover:border-[var(--line-strong)]"
@@ -157,6 +161,7 @@ export function HeroStage({ items, onOpenDetail }: HeroStageProps) {
                   <ChevronLeft className="h-4 w-4" />
                 </button>
                 <button
+                  tabIndex={-1}
                   onClick={() => setIndex((i) => (i + 1) % pool.length)}
                   aria-label="Berikutnya"
                   className="flex h-9 w-9 items-center justify-center rounded-full border transition-colors hover:border-[var(--line-strong)]"
@@ -174,6 +179,7 @@ export function HeroStage({ items, onOpenDetail }: HeroStageProps) {
                 {pool.map((item, idx) => (
                   <button
                     key={item.id}
+                    tabIndex={-1}
                     onClick={() => setIndex(idx)}
                     aria-label={`Slide ${idx + 1}`}
                     className="h-1 rounded-full transition-all duration-300"

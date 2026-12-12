@@ -41,6 +41,7 @@ export function Navigation() {
     <>
       {/* Desktop & Tablet Minimalist Architectural Header */}
       <header
+        data-tv-header="true"
         className={`fixed left-0 right-0 z-40 transition-all duration-300 ${
           isElectron ? 'top-9' : 'top-0'
         }`}
@@ -50,7 +51,7 @@ export function Navigation() {
           borderBottom: scrolled ? '1px solid var(--line)' : '1px solid transparent',
         }}
       >
-        <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between px-5 md:px-10">
+        <div className="tv-header-inner mx-auto flex h-16 max-w-[1440px] items-center justify-between px-5 md:px-10">
           {/* Masthead Wordmark */}
           <button
             onClick={() => {
@@ -80,6 +81,7 @@ export function Navigation() {
               return (
                 <button
                   key={item.id}
+                  data-tv-active-nav={active ? 'true' : undefined}
                   onClick={() => setTab(item.id)}
                   className="relative px-4 py-2 text-sm font-medium transition-colors"
                   style={{ color: active ? 'var(--accent-fg)' : 'var(--fg-muted)' }}

@@ -132,7 +132,7 @@ export function LibraryPage() {
         (watchlist.length === 0 ? (
           <EmptyState text="Daftar Tonton Nanti masih kosong. Tambahkan film dari halaman detail." />
         ) : (
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
+          <div className="tv-grid grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
             {watchlist.map((item, idx) => (
               <MovieCard key={item.id} item={item} onSelect={openMovie} index={idx} />
             ))}
@@ -143,7 +143,7 @@ export function LibraryPage() {
         (favorites.length === 0 ? (
           <EmptyState text="Belum ada film favorit yang disimpan." />
         ) : (
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
+          <div className="tv-grid grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
             {favorites.map((item, idx) => (
               <MovieCard key={item.id} item={item} onSelect={openMovie} index={idx} />
             ))}
@@ -154,7 +154,7 @@ export function LibraryPage() {
         (history.length === 0 ? (
           <EmptyState text="Riwayat tontonan masih kosong. Mulai putar film atau series untuk mencatat progres." />
         ) : (
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
+          <div className="tv-grid grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
             {history.map((entry, idx) => {
               const pct = entry.duration > 0 ? Math.round((entry.currentTime / entry.duration) * 100) : 12;
               return (

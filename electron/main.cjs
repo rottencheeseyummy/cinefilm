@@ -113,6 +113,13 @@ app.whenReady().then(async () => {
     }
     return null;
   });
+  ipcMain.handle('window:clickAt', (_, x, y) => {
+    if (!mainWindow || !Number.isFinite(x) || !Number.isFinite(y)) return;
+    const ix = Math.round(x);
+    const iy = Math.round(y);
+    mainWindow.webContents.sendInputEvent({ type: 'mouseDown', x: ix, y: iy, button: 'left', clickCount: 1 });
+    mainWindow.webContents.sendInputEvent({ type: 'mouseUp', x: ix, y: iy, button: 'left', clickCount: 1 });
+  });
 
   createWindow(bridgeInstance.baseUrl);
 

@@ -186,7 +186,7 @@ export function ExplorePage({ initialPath }: { initialPath?: string }) {
         <MirrorBanner message={error} onRetry={() => loadPage(activePath, 1, false)} />
       ) : (
         <>
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
+          <div className="tv-grid grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6">
             {items.map((item, idx) => (
               <MovieCard key={`${item.id}-${idx}`} item={item} onSelect={openMovie} index={idx % 12} />
             ))}

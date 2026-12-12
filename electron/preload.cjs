@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('cinefilmDesktop', {
   close: () => ipcRenderer.invoke('window:close'),
   isMaximized: () => ipcRenderer.invoke('window:isMaximized'),
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
+  clickAt: (x, y) => ipcRenderer.invoke('window:clickAt', x, y),
   onMaximizeChange: (cb) => {
     const handler = (_, isMax) => cb(Boolean(isMax));
     ipcRenderer.on('window:maximized', handler);
